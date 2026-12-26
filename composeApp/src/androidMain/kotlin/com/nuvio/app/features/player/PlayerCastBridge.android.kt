@@ -1,6 +1,10 @@
 package com.nuvio.app.features.player
 
 import com.nuvio.app.features.autosync.AutoSyncPlayerController
+import com.nuvio.app.features.player.losslesscast.LosslessCastHub
+import com.nuvio.app.features.player.losslesscast.LosslessCastRequest
+import com.nuvio.app.features.player.losslesscast.LosslessCastStatus
+import com.nuvio.app.features.streams.StreamSubtitle
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -61,6 +65,9 @@ private const val CAST_STOP_DELAY_MS = 1_200L
 internal data class PlayerCastSource(
     val url: String,
     val audioUrl: String?,
+    val headers: Map<String, String>,
+    val encrypted: Boolean,
+    val subtitles: List<StreamSubtitle>,
     val responseHeaders: Map<String, String>,
     val streamType: String?,
     val initialPositionMs: Long?,
@@ -108,6 +115,44 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     private var lastRemoteEnded: Boolean = false
     private var started = false
 
+    // Lossless Caster, the other kind of TV this can cast to
+    private var tvKey: String? = null
+    private var tvStatus = LosslessCastStatus()
+    private var tvPaused = false
+    private var tvSpeed = 1f
+    private var chosenSubtitleUrl: String? = null
+
+    private val tvObserver = object : LosslessCastHub.Observer {
+        override fun onTvConnected() {
+            runCatching { castContext?.sessionManager?.endCurrentSession(true) }
+            loadedUrl = null
+            refreshMode()
+            if (!isCasting) emitLocal()
+        }
+
+        override fun onTvStatus(status: LosslessCastStatus) = onTvReport(status)
+
+        override fun onTvReconnected(status: LosslessCastStatus?) {
+            if (!isCasting || tvKey == null) return
+            if (status?.key == tvKey && status?.state != "error") return
+            if (LosslessCastHub.playsWithoutPhone) {
+                // It went on without this phone and has finished or been stopped since.
+                LosslessCastHub.disconnect(stopPlayback = false)
+            } else {
+                loadedUrl = null
+                ensureLoaded(startAt = lastRemotePositionMs)
+            }
+        }
+
+        override fun onTvGone(resumeHere: Boolean) = onTvLost(resumeHere)
+
+        override fun onTvsChanged() {
+            if (!isCasting) emitLocal()
+        }
+    }
+
+    private val onTv: Boolean get() = LosslessCastHub.connectedName != null
+
     private val castStateListener = CastStateListener { state ->
         castState = state
         if (!isCasting) emitLocal()
@@ -144,9 +189,11 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     }
 
     fun start() {
-        val cast = castContext ?: return
         if (started) return
         started = true
+        LosslessCastHub.attach(tvObserver)
+        if (onTv) refreshMode()
+        val cast = castContext ?: return emitLocal()
         pendingStop?.let { stopHandler.removeCallbacks(it) }
         pendingStop = null
         castState = cast.castState
@@ -165,6 +212,9 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     }
 
     fun release() {
+        LosslessCastHub.detach(tvObserver, stopPlayback = tvKey != null)
+        val wasOnTv = tvKey != null
+        tvKey = null
         val cast = castContext
         if (cast != null && started) {
             cast.removeCastStateListener(castStateListener)
@@ -172,7 +222,7 @@ internal class PlayerCastBridge(private val hostContext: Context) {
             cast.sessionManager.removeSessionManagerListener(sessionListener, CastSession::class.java)
         }
         started = false
-        val hadMedia = isCasting && loadedUrl != null
+        val hadMedia = !wasOnTv && isCasting && loadedUrl != null
         detachClient()
         mainHandler.removeCallbacksAndMessages(null)
         if (hadMedia) scheduleRemoteStop(appContext)
@@ -184,6 +234,7 @@ internal class PlayerCastBridge(private val hostContext: Context) {
         controllerSink: (PlayerEngineController) -> Unit,
     ) {
         val changed = this.source?.url != source.url
+        if (changed) chosenSubtitleUrl = null
         this.source = source
         this.snapshotSink = snapshotSink
         this.controllerSink = controllerSink
@@ -206,6 +257,7 @@ internal class PlayerCastBridge(private val hostContext: Context) {
         latestLocal = snapshot
         if (isCasting) {
             if (snapshot.isPlaying) delegate?.pause()
+            if (onTv && loadedUrl == null) ensureLoaded()
         } else {
             emitLocal()
         }
@@ -217,8 +269,18 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     }
 
     fun showDialog() {
-        val cast = castContext ?: return
         val activity = hostContext.findHostActivity() ?: return
+        if (activity.isFinishing) return
+        val castState = castContext?.castState
+        if (!onTv && (castState == CastState.CONNECTED || castState == CastState.CONNECTING)) {
+            showGoogleCastDialog(activity)
+        } else {
+            LosslessCastHub.showDialog(activity, castContext?.let { { showGoogleCastDialog(activity) } })
+        }
+    }
+
+    private fun showGoogleCastDialog(activity: Activity) {
+        val cast = castContext ?: return
         if (activity.isFinishing) return
         runCatching {
             if (cast.castState == CastState.CONNECTED || cast.castState == CastState.CONNECTING) {
@@ -232,12 +294,14 @@ internal class PlayerCastBridge(private val hostContext: Context) {
 
     fun play(): Boolean {
         if (!isCasting) return false
+        if (tvCommand("cmd" to "play")) tvPaused = false
         client?.takeIf { loadedUrl != null }?.play()
         return true
     }
 
     fun pause(): Boolean {
         if (!isCasting) return false
+        if (tvCommand("cmd" to "pause")) tvPaused = true
         client?.takeIf { loadedUrl != null }?.pause()
         return true
     }
@@ -245,6 +309,7 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     fun seekTo(positionMs: Long): Boolean {
         if (!isCasting) return false
         val target = positionMs.coerceAtLeast(0L)
+        if (tvCommand("cmd" to "seek", "pos" to target)) lastRemotePositionMs = target
         client?.takeIf { loadedUrl != null }?.seek(
             MediaSeekOptions.Builder().setPosition(target).build(),
         )
@@ -254,12 +319,15 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     fun seekBy(offsetMs: Long): Boolean {
         if (!isCasting) return false
         val current = client?.approximateStreamPosition ?: lastRemotePositionMs
-        val duration = client?.streamDuration?.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val duration = (if (onTv) tvStatus.durationMs else client?.streamDuration)
+            ?.takeIf { it > 0L } ?: Long.MAX_VALUE
         return seekTo((current + offsetMs).coerceIn(0L, duration))
     }
 
     fun setSpeed(speed: Float): Boolean {
         if (!isCasting) return false
+        tvSpeed = speed
+        tvCommand("cmd" to "speed", "rate" to speed)
         client?.takeIf { loadedUrl != null }?.setPlaybackRate(speed.toDouble().coerceIn(0.5, 2.0))
         return true
     }
@@ -273,6 +341,7 @@ internal class PlayerCastBridge(private val hostContext: Context) {
 
     fun remoteVolume(): PlayerAudioLevel? {
         if (!isCasting) return null
+        if (onTv) return PlayerAudioLevel(fraction = tvStatus.volume, isMuted = tvStatus.volume <= 0.001f)
         val current = session ?: return null
         return runCatching {
             PlayerAudioLevel(
@@ -284,15 +353,139 @@ internal class PlayerCastBridge(private val hostContext: Context) {
 
     fun setRemoteVolume(level: Float): PlayerAudioLevel? {
         if (!isCasting) return null
-        val current = session ?: return null
         val target = level.coerceIn(0f, 1f)
+        if (onTv) {
+            tvStatus = tvStatus.copy(volume = target)
+            LosslessCastHub.command("cmd" to "volume", "level" to target)
+            return PlayerAudioLevel(fraction = target, isMuted = target <= 0.001f)
+        }
+        val current = session ?: return null
         return runCatching {
             current.volume = target.toDouble()
             PlayerAudioLevel(fraction = target, isMuted = target <= 0.001f)
         }.getOrNull()
     }
 
+    private fun tvCommand(vararg pairs: Pair<String, Any>): Boolean {
+        if (!onTv || tvKey == null) return false
+        LosslessCastHub.command(*pairs)
+        return true
+    }
+
+    /** The person picked other audio or subtitles; the local player has already switched. */
+    fun onTracksChosen(subtitleUrl: String? = chosenSubtitleUrl, audioIndex: Int? = null, subtitleIndex: Int? = null) {
+        val before = chosenSubtitleUrl
+        chosenSubtitleUrl = subtitleUrl
+        if (!isCasting || !onTv || tvKey == null) return
+        if (subtitleUrl != null || before != null) {
+            loadedUrl = null // a separate subtitle file only comes with a fresh start
+            ensureLoaded(startAt = lastRemotePositionMs)
+        } else {
+            tvCommand(
+                "cmd" to "tracks",
+                "audio" to (audioIndex ?: selectedAudioIndex()),
+                "text" to (subtitleIndex ?: selectedSubtitleIndex()),
+            )
+        }
+    }
+
+    private fun selectedAudioIndex(): Int =
+        runCatching { delegate?.getAudioTracks()?.firstOrNull { it.isSelected }?.index }.getOrNull() ?: -1
+
+    private fun selectedSubtitleIndex(): Int =
+        runCatching { delegate?.getSubtitleTracks()?.firstOrNull { it.isSelected }?.index }.getOrNull() ?: -1
+
+    private fun loadOnTv(src: PlayerCastSource, startMs: Long) {
+        val subtitleUrl = chosenSubtitleUrl
+        lastRemotePositionMs = startMs
+        tvStatus = LosslessCastStatus(state = "buffering", positionMs = startMs, volume = tvStatus.volume)
+        tvPaused = false
+        tvKey = LosslessCastHub.load(
+            appContext,
+            LosslessCastRequest(
+                url = src.url,
+                headers = src.headers,
+                mimeType = src.streamingMimeType(),
+                title = listOfNotNull(nowPlaying?.title, nowPlaying?.subtitle?.takeIf { it.isNotBlank() })
+                    .joinToString(" - "),
+                startMs = startMs,
+                durationMs = latestLocal.durationMs,
+                speed = tvSpeed,
+                audioIndex = selectedAudioIndex(),
+                subtitleIndex = if (subtitleUrl == null) selectedSubtitleIndex() else -1,
+                subtitleUrl = subtitleUrl,
+                subtitleHeaders = src.subtitles.firstOrNull { it.url == subtitleUrl }?.headers.orEmpty(),
+                subtitleMimeType = subtitleUrl?.let(PlayerSubtitleUtils::mimeTypeFromUrl),
+            ),
+        )
+    }
+
+    /** Only for HLS and DASH: the TV recognises ordinary files by their contents. */
+    private fun PlayerCastSource.streamingMimeType(): String? =
+        playbackMediaItemFromUrl(url = url, responseHeaders = responseHeaders, streamType = streamType)
+            .localConfiguration?.mimeType
+            ?.takeIf { it == "application/x-mpegURL" || it == "application/dash+xml" }
+
+    private fun onTvReport(status: LosslessCastStatus) {
+        val key = tvKey
+        if (!isCasting || key == null) return
+        if (status.key == key) {
+            tvStatus = status
+            if (status.state == "error") {
+                showMessage(Res.string.player_cast_playback_failed)
+                LosslessCastHub.disconnect(stopPlayback = true)
+                return
+            }
+            emitRemote()
+        } else if (status.state == "stopped" && tvStatus.state in setOf("playing", "paused")) {
+            // Someone pressed Back on the TV remote.
+            tvPaused = true
+            LosslessCastHub.disconnect(stopPlayback = false)
+        }
+    }
+
+    private fun onTvLost(resume: Boolean) {
+        val hadMedia = tvKey != null
+        val ended = tvStatus.state == "ended"
+        val resumePlaying = resume && !tvPaused && tvStatus.state != "paused"
+        val resumeAt = lastRemotePositionMs
+        tvKey = null
+        tvStatus = LosslessCastStatus()
+        loadedUrl = null
+        isCasting = false
+        deviceName = null
+        if (hadMedia && !ended) {
+            delegate?.seekTo(resumeAt)
+            if (resumePlaying) delegate?.play()
+        }
+        emitLocal()
+    }
+
+    private fun emitTv() {
+        val state = tvStatus.state
+        val ended = state == "ended"
+        val duration = tvStatus.durationMs.takeIf { it > 0L } ?: latestLocal.durationMs
+        lastRemotePositionMs = if (ended && duration > 0L) duration else tvStatus.positionMs
+        lastRemotePlaying = state == "playing" || state == "buffering"
+        lastRemoteEnded = ended
+        snapshotSink(
+            latestLocal.copy(
+                isLoading = state == "buffering",
+                isPlaying = lastRemotePlaying && !tvPaused,
+                isEnded = ended,
+                endedEarly = false,
+                durationMs = duration,
+                positionMs = lastRemotePositionMs,
+                bufferedPositionMs = maxOf(tvStatus.bufferedMs, lastRemotePositionMs),
+                playbackSpeed = tvSpeed,
+                castAvailable = true,
+                castDeviceName = deviceName,
+            ),
+        )
+    }
+
     private fun onSessionAvailable(newSession: CastSession) {
+        if (onTv) LosslessCastHub.disconnect(stopPlayback = true)
         detachClient()
         session = newSession
         deviceName = newSession.castDevice?.friendlyName
@@ -332,8 +525,9 @@ internal class PlayerCastBridge(private val hostContext: Context) {
 
     private fun refreshMode() {
         val src = source
-        val connected = session?.isConnected == true && client != null
-        val castable = src != null && src.isCastable()
+        val connected = onTv || session?.isConnected == true && client != null
+        val castable = src != null && if (onTv) src.isCastableToTv() else src.isCastable()
+        if (onTv) deviceName = LosslessCastHub.connectedName
         val shouldCast = connected && castable
         if (connected && src != null && !castable && warnedUrl != src.url) {
             warnedUrl = src.url
@@ -354,8 +548,9 @@ internal class PlayerCastBridge(private val hostContext: Context) {
         }
     }
 
-    private fun ensureLoaded() {
-        val remote = client ?: return
+    private fun ensureLoaded(startAt: Long? = null) {
+        val remote = client
+        if (remote == null && !onTv) return
         val src = source ?: return
         if (loadedUrl == src.url) return
         if (nowPlaying == null && !metadataGraceOver) {
@@ -371,12 +566,17 @@ internal class PlayerCastBridge(private val hostContext: Context) {
             }
             return
         }
-        val startMs = latestLocal.positionMs.takeIf { it > 0L }
+        val startMs = startAt ?: latestLocal.positionMs.takeIf { it > 0L }
             ?: src.initialPositionMs
             ?: 0L
         pendingStartMs = startMs
         loadedUrl = src.url
         lastRemoteEnded = false
+        if (onTv || remote == null) {
+            loadOnTv(src, startMs)
+            emitRemote()
+            return
+        }
         val request = MediaLoadRequestData.Builder()
             .setMediaInfo(buildMediaInfo(src))
             .setAutoplay(true)
@@ -433,13 +633,18 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     private fun emitLocal() {
         snapshotSink(
             latestLocal.copy(
-                castAvailable = castContext != null && (castState != CastState.NO_DEVICES_AVAILABLE || hasCastRoutes()),
+                castAvailable = LosslessCastHub.hasDevices ||
+                    castContext != null && (castState != CastState.NO_DEVICES_AVAILABLE || hasCastRoutes()),
                 castDeviceName = deviceName,
             ),
         )
     }
 
     private fun emitRemote() {
+        if (onTv) {
+            emitTv()
+            return
+        }
         val remote = client
         val status = remote?.mediaStatus
         val matches = remote != null && loadedUrl != null && status?.mediaInfo?.contentId == loadedUrl
@@ -477,6 +682,9 @@ internal class PlayerCastBridge(private val hostContext: Context) {
         val text = runBlocking { getString(resource) }
         Toast.makeText(appContext, text, Toast.LENGTH_LONG).show()
     }
+
+    private fun PlayerCastSource.isCastableToTv(): Boolean =
+        audioUrl.isNullOrBlank() && !encrypted && LosslessCastHub.canPlay(url, streamingMimeType())
 
     private fun PlayerCastSource.isCastable(): Boolean {
         if (!audioUrl.isNullOrBlank()) return false
@@ -552,6 +760,31 @@ private open class PlayerCastAwareController(
         base.updateNowPlayingMetadata(info)
     }
 
+    override fun selectAudioTrack(index: Int) {
+        base.selectAudioTrack(index)
+        bridge.onTracksChosen(audioIndex = index)
+    }
+
+    override fun selectSubtitleTrack(index: Int) {
+        base.selectSubtitleTrack(index)
+        bridge.onTracksChosen(subtitleUrl = null, subtitleIndex = index)
+    }
+
+    override fun setSubtitleUri(url: String) {
+        base.setSubtitleUri(url)
+        bridge.onTracksChosen(subtitleUrl = url)
+    }
+
+    override fun clearExternalSubtitle() {
+        base.clearExternalSubtitle()
+        bridge.onTracksChosen(subtitleUrl = null, subtitleIndex = -1)
+    }
+
+    override fun clearExternalSubtitleAndSelect(trackIndex: Int) {
+        base.clearExternalSubtitleAndSelect(trackIndex)
+        bridge.onTracksChosen(subtitleUrl = null, subtitleIndex = trackIndex)
+    }
+
     override fun showCastDialog() {
         bridge.showDialog()
     }
@@ -606,6 +839,22 @@ private tailrec fun Context.findHostActivity(): Activity? =
 
 private class AutoSyncCastAwareController(
     base: PlayerEngineController,
-    bridge: PlayerCastBridge,
-    autoSync: AutoSyncPlayerController,
-) : PlayerCastAwareController(base, bridge), AutoSyncPlayerController by autoSync
+    private val castBridge: PlayerCastBridge,
+    private val autoSync: AutoSyncPlayerController,
+) : PlayerCastAwareController(base, castBridge), AutoSyncPlayerController by autoSync {
+
+    override fun setSubtitleUriWithAutoSync(url: String) {
+        autoSync.setSubtitleUriWithAutoSync(url)
+        castBridge.onTracksChosen(subtitleUrl = url)
+    }
+
+    override fun setSubtitleUriWithSelectedAutoSync(url: String) {
+        autoSync.setSubtitleUriWithSelectedAutoSync(url)
+        castBridge.onTracksChosen(subtitleUrl = url)
+    }
+
+    override fun setSubtitleUriWithRestoredAutoSync(url: String) {
+        autoSync.setSubtitleUriWithRestoredAutoSync(url)
+        castBridge.onTracksChosen(subtitleUrl = url)
+    }
+}

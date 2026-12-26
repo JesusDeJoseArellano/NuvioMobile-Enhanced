@@ -35,6 +35,10 @@ import com.nuvio.app.features.autosync.AutoSyncMpvEngineController
 import com.nuvio.app.features.audiosync.AudioSyncNativeRegistry
 import com.nuvio.app.features.audiosync.createIosAudioSyncFallback
 import com.nuvio.app.features.autosync.IosAutoSyncMpvPlatform
+import com.nuvio.app.features.player.losslesscast.LosslessCastHub
+import com.nuvio.app.features.player.losslesscast.LosslessPlayerCast
+import com.nuvio.app.features.player.losslesscast.LosslessPlayerCastOverlay
+import com.nuvio.app.features.player.losslesscast.LosslessPlayerCastSource
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlinx.coroutines.delay
@@ -478,6 +482,9 @@ actual fun PlatformPlayerSurface(
 
     // AutoSync: the original subtitle shows right away and a confident result replaces it.
     val coroutineScope = rememberCoroutineScope()
+    val cast = remember(useYoutubeChunkedPlayback, coroutineScope) {
+        if (useYoutubeChunkedPlayback) null else LosslessPlayerCast(coroutineScope)
+    }
     val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
     val sanitizedSourceHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
     val autoSyncCoordinator = remember(sourceUrl, sanitizedSourceHeaders, coroutineScope) {
@@ -512,7 +519,109 @@ actual fun PlatformPlayerSurface(
     val autoSyncController = remember(controller, autoSyncCoordinator) {
         object :
             AutoSyncMpvEngineController(controller, autoSyncCoordinator, bridge::replaceExternalSubtitle),
-            PlayerSystemControlSource by controller {}
+            PlayerSystemControlSource by controller {
+            override fun play() {
+                if (cast?.play() != true) super.play()
+            }
+
+            override fun pause() {
+                if (cast?.pause() != true) super.pause()
+            }
+
+            override fun seekTo(positionMs: Long) {
+                if (cast?.seekTo(positionMs) != true) super.seekTo(positionMs)
+            }
+
+            override fun seekBy(offsetMs: Long) {
+                if (cast?.seekBy(offsetMs) != true) super.seekBy(offsetMs)
+            }
+
+            override fun retry() {
+                if (cast?.retry() != true) super.retry()
+            }
+
+            override fun setPlaybackSpeed(speed: Float) {
+                if (cast?.setSpeed(speed) != true) super.setPlaybackSpeed(speed)
+            }
+
+            override fun currentPlayerVolume(): PlayerAudioLevel = cast?.volume() ?: super.currentPlayerVolume()
+
+            override fun setPlayerVolume(level: Float): PlayerAudioLevel =
+                cast?.setVolume(level) ?: super.setPlayerVolume(level)
+
+            override fun updateNowPlayingMetadata(info: PlayerNowPlayingInfo) {
+                cast?.onNowPlaying(info)
+                super.updateNowPlayingMetadata(info)
+            }
+
+            override fun selectAudioTrack(index: Int) {
+                super.selectAudioTrack(index)
+                cast?.onTracksChosen(audioIndex = index)
+            }
+
+            override fun selectSubtitleTrack(index: Int) {
+                super.selectSubtitleTrack(index)
+                cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = index)
+            }
+
+            override fun setSubtitleUri(url: String) {
+                super.setSubtitleUri(url)
+                cast?.onTracksChosen(newSubtitleUrl = url)
+            }
+
+            override fun setSubtitleUriWithAutoSync(url: String) {
+                super.setSubtitleUriWithAutoSync(url)
+                cast?.onTracksChosen(newSubtitleUrl = url)
+            }
+
+            override fun setSubtitleUriWithSelectedAutoSync(url: String) {
+                super.setSubtitleUriWithSelectedAutoSync(url)
+                cast?.onTracksChosen(newSubtitleUrl = url)
+            }
+
+            override fun setSubtitleUriWithRestoredAutoSync(url: String) {
+                super.setSubtitleUriWithRestoredAutoSync(url)
+                cast?.onTracksChosen(newSubtitleUrl = url)
+            }
+
+            override fun clearExternalSubtitle() {
+                super.clearExternalSubtitle()
+                cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = -1)
+            }
+
+            override fun clearExternalSubtitleAndSelect(trackIndex: Int) {
+                super.clearExternalSubtitleAndSelect(trackIndex)
+                cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = trackIndex)
+            }
+
+            override fun showCastDialog() {
+                if (cast != null) LosslessCastHub.showDialog()
+            }
+        }
+    }
+
+    if (cast != null) {
+        // The plain controller: what the cast tells the local player must not come back to the cast.
+        LaunchedEffect(cast, controller, sourceUrl, sourceAudioUrl, sourceHeaders, externalSubtitles) {
+            val castSource = moveUrlCredentialsToHeader(sourceUrl, sanitizedSourceHeaders)
+            cast.bind(
+                controller,
+                LosslessPlayerCastSource(
+                    url = castSource.url,
+                    headers = castSource.headers,
+                    audioUrl = sourceAudioUrl,
+                    responseHeaders = sourceResponseHeaders,
+                    streamType = streamType,
+                    encrypted = clearKeys != null,
+                    subtitles = externalSubtitles,
+                    initialPositionMs = initialPositionMs,
+                ),
+            )
+        }
+        DisposableEffect(cast) {
+            cast.start()
+            onDispose { cast.release() }
+        }
     }
 
     LaunchedEffect(autoSyncController, sourceUrl, sourceAudioUrl, sourceHeaders, sourceResponseHeaders) {
@@ -554,7 +663,7 @@ actual fun PlatformPlayerSurface(
             subtitlesJson = encodeExternalSubtitlesForBridge(externalSubtitles),
             lavfOptions = lavfOptions,
         )
-        if (playWhenReady) {
+        if (playWhenReady && cast?.isCasting != true) {
             InAppLogger.debug("Player/iOS", "initial play requested")
             bridge.play()
         } else {
@@ -566,7 +675,7 @@ actual fun PlatformPlayerSurface(
     // Update playWhenReady
     LaunchedEffect(bridge, playWhenReady) {
         InAppLogger.debug("Player/iOS", "playWhenReady changed=$playWhenReady")
-        if (playWhenReady) bridge.play() else bridge.pause()
+        if (playWhenReady && cast?.isCasting != true) bridge.play() else bridge.pause()
     }
 
     // Update resize mode
@@ -595,7 +704,7 @@ actual fun PlatformPlayerSurface(
     }
 
     // Polling for snapshots
-    LaunchedEffect(bridge) {
+    LaunchedEffect(bridge, cast) {
         var lastReportedError: String? = null
         var chapters = emptyList<PlayerChapter>()
         var chaptersDurationMs = 0L
@@ -639,14 +748,14 @@ actual fun PlatformPlayerSurface(
                 mediaInfoJson = bridge.getMediaInfoJson(),
                 chapters = chapters,
             ).copy(animeEnhancement = animeStatus)
-            latestOnSnapshot.value(snapshot)
+            latestOnSnapshot.value(cast?.onLocalSnapshot(snapshot) ?: snapshot)
             val errorMessage = bridge.getErrorMessage().ifBlank { null }
             if (errorMessage != lastReportedError) {
                 lastReportedError = errorMessage
                 if (errorMessage != null) {
                     InAppLogger.error("Player/iOS", "Bridge error=$errorMessage")
                 }
-                latestOnError.value(errorMessage)
+                if (errorMessage == null || cast?.isCasting != true) latestOnError.value(errorMessage)
             }
             delay(250L)
         }
@@ -695,7 +804,8 @@ actual fun PlatformPlayerSurface(
             videoResizeMode = resizeMode,
             controlsVisible = controlsVisible,
         )
-        
+        if (cast != null) LosslessPlayerCastOverlay(cast)
+
         if (useNativeController) {
             var isPlayingLocal by remember { mutableStateOf(playWhenReady) }
             

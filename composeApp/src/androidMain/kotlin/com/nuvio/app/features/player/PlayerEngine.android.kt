@@ -196,6 +196,9 @@ actual fun PlatformPlayerSurface(
                 source = PlayerCastSource(
                     url = sourceUrl,
                     audioUrl = sourceAudioUrl,
+                    headers = sanitizePlaybackHeaders(sourceHeaders),
+                    encrypted = clearKeys != null,
+                    subtitles = externalSubtitles,
                     responseHeaders = sanitizePlaybackResponseHeaders(sourceResponseHeaders),
                     streamType = streamType,
                     initialPositionMs = initialPositionMs,
