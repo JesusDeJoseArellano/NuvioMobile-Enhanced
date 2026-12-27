@@ -52,9 +52,13 @@ internal fun PlayerScreenRuntime.BindWatchPlaceChoice() {
                 TvReceiver.connectedName != null && !initialLoadCompleted
         }
     }
+    // Read here, not in the effect, so that a change runs it again.
+    val remote = onTv
+    val upright = remote || !watchPlaceChosen
+    val mini = isMiniPresentation
     SideEffect {
-        playsOnTv = onTv
-        if (!isMiniPresentation) PlayerUprightMode.upright = onTv || !watchPlaceChosen
+        playsOnTv = remote
+        if (!mini) PlayerUprightMode.upright = upright
     }
     DisposableEffect(this) {
         onDispose { PlayerUprightMode.upright = true }
