@@ -990,7 +990,7 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
         }
     }
 
-    BindTvQueueEffects()
+    BindTvQueueEffects(shuffled = shuffleSettings.enabled)
 
     LaunchedEffect(isMoviePlayback, playerSettingsUiState.movieRecommendationsEnabled, playerMeta?.id, playerMeta?.moreLikeThisSource) {
         val meta = playerMeta

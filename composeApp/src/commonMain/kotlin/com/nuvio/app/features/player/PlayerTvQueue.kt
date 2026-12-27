@@ -55,7 +55,7 @@ internal fun PlayerScreenRuntime.BindWatchPlaceChoice() {
 
 /** Finds the sources of the next episodes and hands them to the TV while this one plays. */
 @Composable
-internal fun PlayerScreenRuntime.BindTvQueueEffects() {
+internal fun PlayerScreenRuntime.BindTvQueueEffects(shuffled: Boolean) {
     val enabled = playerSettingsUiState.streamAutoPlayNextEpisodeEnabled && !isPartySynced
     LaunchedEffect(
         activePlaybackKey,
@@ -63,7 +63,7 @@ internal fun PlayerScreenRuntime.BindTvQueueEffects() {
         enabled,
         playerMetaVideos.size,
         nextEpisodeInfo?.videoId,
-        shuffleSettings.enabled,
+        shuffled,
         showEpisodesPanel,
         playerSettingsUiState.stillWatchingEnabled,
         playerSettingsUiState.stillWatchingEpisodeThreshold,
@@ -84,7 +84,7 @@ internal fun PlayerScreenRuntime.BindTvQueueEffects() {
             TV_QUEUE_SIZE
         }
         while (tvQueue.size < size) {
-            val episode = episodeAfterTvQueue() ?: break
+            val episode = episodeAfterTvQueue(shuffled) ?: break
             val stream = findStreamForTvQueue(episode) ?: break
             val item = tvQueueItem(stream, episode) ?: break
             tvQueue = tvQueue + TvQueuedEpisode(item, stream, episode)
@@ -93,10 +93,10 @@ internal fun PlayerScreenRuntime.BindTvQueueEffects() {
     }
 }
 
-private fun PlayerScreenRuntime.episodeAfterTvQueue(): MetaVideo? {
+private fun PlayerScreenRuntime.episodeAfterTvQueue(shuffled: Boolean): MetaVideo? {
     val last = tvQueue.lastOrNull()?.episode
     val next = when {
-        !shuffleSettings.enabled -> PlayerNextEpisodeRules.resolveNextEpisode(
+        !shuffled -> PlayerNextEpisodeRules.resolveNextEpisode(
             videos = playerMetaVideos,
             currentSeason = last?.season ?: activeSeasonNumber,
             currentEpisode = last?.episode ?: activeEpisodeNumber,
