@@ -23,6 +23,8 @@ private const val TV_QUEUE_SIZE = 3
 private const val TV_QUEUE_START_DELAY_MS = 8_000L
 private const val TV_QUEUE_SEARCH_LIMIT_MS = 150_000L
 private const val TV_NEXT_ANSWER_LIMIT_MS = 10_000L
+private const val TV_GONE_DELAY_MS = 1_500L
+private const val TV_FINISHED_DELAY_MS = 20_000L
 
 /** An episode as the TV needs it: an address that the TV can open by itself. */
 data class TvQueueItem(
@@ -62,6 +64,20 @@ internal fun PlayerScreenRuntime.BindWatchPlaceChoice() {
     }
     DisposableEffect(this) {
         onDispose { PlayerUprightMode.upright = true }
+    }
+    val parked = TvReceiver.isParked
+    val finished = playbackSnapshot.isEnded && !nextEpisodeAutoPlaySearching && nextEpisodeAutoPlayCountdown == null
+    LaunchedEffect(this, parked, finished) {
+        if (!parked || !finished) return@LaunchedEffect
+        delay(TV_FINISHED_DELAY_MS)
+        flushWatchProgress()
+        TvReceiver.closeParked()
+    }
+    LaunchedEffect(this, parked, remote) {
+        if (!parked || remote) return@LaunchedEffect
+        delay(TV_GONE_DELAY_MS) // between two episodes nothing is on the TV for a moment
+        flushWatchProgress()
+        TvReceiver.closeParked()
     }
 
     val chooseTv = rememberTvReceiverChooser()
@@ -239,6 +255,7 @@ internal fun PlayerScreenRuntime.onTvMovedOn(move: TvMovedOn) {
     // The TV is already somewhere in this episode; it isn't to be moved.
     activeInitialPositionMs = 0L
     activeInitialProgressFraction = null
+    tvPickedTracksFor = target.episode.id
     tvQueueVideoId = target.episode.id
     tvQueue = rest
     tvMoveHandled = false

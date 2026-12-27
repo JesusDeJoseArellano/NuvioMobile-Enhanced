@@ -13,6 +13,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -44,7 +45,12 @@ import platform.UIKit.UIKeyboardTypeDecimalPad
 import platform.UIKit.UIKeyboardTypeNumberPad
 import platform.UIKit.UITextField
 import platform.UIKit.UIViewController
+import platform.CoreCrypto.CC_SHA256
+import platform.CoreCrypto.CC_SHA256_DIGEST_LENGTH
 import platform.posix.memcpy
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /** Something to play on the TV. */
 internal data class LosslessCastRequest(
@@ -81,7 +87,13 @@ internal object LosslessCastHub {
 
     private const val TAG = "LosslessCast"
     private const val CODES = "lossless_caster_codes"
+    private const val LAST_TV = "lossless_caster_last_tv"
     private const val STOP_DELAY_MS = 1_200L
+
+    /** The version of the TV app that comes with this app. */
+    private const val APP_VERSION = 6
+    private const val APP_FILE = "files/LosslessCasterTV.apk"
+    private val REST_AFTER_DISCONNECT = 15.minutes
     private const val MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 
     private val scope: CoroutineScope = MainScope()
@@ -93,6 +105,14 @@ internal object LosslessCastHub {
     private var turn = 0
     private var stopLater: Job? = null
     private var loading: Job? = null
+
+    /** After someone disconnects, the TV isn't connected by itself again for a while. */
+    private var restUntil: TimeMark? = null
+    private var updateOffered = false
+    @Volatile private var appUpdate: Pair<String, ByteArray>? = null
+
+    /** What the TV said there is to choose from. */
+    var tracks: LosslessCastTracks? = null
 
     // Read from the threads that serve the TV. Replaced as a whole, never changed in place.
     @Volatile private var offered: Map<String, (Long) -> LosslessCastContent?> = emptyMap()
@@ -149,6 +169,11 @@ internal object LosslessCastHub {
                 title = getString(Res.string.player_cast_casting_to, connected.device.name),
                 message = null,
                 buttons = listOfNotNull(
+                    if (connected.version < APP_VERSION) {
+                        getString(Res.string.player_cast_tv_update) to { updateTvApp() }
+                    } else {
+                        null
+                    },
                     getString(Res.string.player_cast_tv_stop) to { disconnect(stopPlayback = true) },
                     if (playsWithoutPhone) {
                         getString(Res.string.player_cast_tv_leave) to { disconnect(stopPlayback = false) }
@@ -163,7 +188,12 @@ internal object LosslessCastHub {
     /** Fills the list ahead of time. */
     fun lookForTvs() {
         if (client != null || looking?.isActive == true) return
-        looking = scope.launch { known = findTvs() }
+        looking = scope.launch { findKnown() }
+    }
+
+    private suspend fun findKnown() {
+        known = findTvs()
+        if (client == null) connectToLastTv()
     }
 
     private suspend fun findTvs(): List<LosslessCastDevice> {
@@ -178,7 +208,8 @@ internal object LosslessCastHub {
 
     private suspend fun chooseTv(problem: StringResource? = null) {
         looking?.join()
-        if (known.isEmpty()) known = findTvs()
+        if (known.isEmpty()) findKnown()
+        if (client != null) return // the TV from last time was there, which counts as the choice
         val tvs = known
         val current = choice
         val message = problem ?: Res.string.player_cast_tv_none.takeIf { tvs.isEmpty() }
@@ -228,28 +259,49 @@ internal object LosslessCastHub {
         }
     }
 
+    private fun makeClient(): LosslessCastClient {
+        lateinit var made: LosslessCastClient
+        fun ifCurrent(block: () -> Unit) {
+            scope.launch { if (client === made) block() }
+        }
+        made = LosslessCastClient(
+            sockets = PosixSockets,
+            context = Dispatchers.IO,
+            content = { key, position ->
+                val update = appUpdate?.takeIf { it.first == key }
+                if (update != null) BytesContent(update.second, position) else offered[key]?.invoke(position)
+            },
+            onStatus = { status -> ifCurrent { observer?.onTvStatus(status) } },
+            onReconnected = { status -> ifCurrent { observer?.onTvReconnected(status) } },
+            onClosed = {
+                ifCurrent {
+                    client = null
+                    queued = emptyList()
+                    offered = emptyMap()
+                    observer?.onTvGone(resumeHere = !playsWithoutPhone)
+                }
+            },
+            onTracks = { report -> ifCurrent { tracks = report } },
+        )
+        return made
+    }
+
+    private fun accept(made: LosslessCastClient) {
+        InAppLogger.info(TAG, "connected to TV app version=${made.version}")
+        client = made
+        tracks = null
+        restUntil = null
+        rememberTv(made)
+        observer?.onTvConnected()
+        val chosen = choice
+        choice = null
+        if (chosen != null) chosen.onConnected() else offerUpdateOnce()
+    }
+
     private fun connect(host: String, code: String = "", typed: Boolean = false) {
         val mine = ++turn
         scope.launch {
-            lateinit var made: LosslessCastClient
-            fun ifCurrent(block: () -> Unit) {
-                scope.launch { if (client === made) block() }
-            }
-            made = LosslessCastClient(
-                sockets = PosixSockets,
-                context = Dispatchers.IO,
-                content = { key, position -> offered[key]?.invoke(position) },
-                onStatus = { status -> ifCurrent { observer?.onTvStatus(status) } },
-                onReconnected = { status -> ifCurrent { observer?.onTvReconnected(status) } },
-                onClosed = {
-                    ifCurrent {
-                        client = null
-                        queued = emptyList()
-                        offered = emptyMap()
-                        observer?.onTvGone(resumeHere = !playsWithoutPhone)
-                    }
-                },
-            )
+            val made = makeClient()
             try {
                 withContext(Dispatchers.IO) { connectPatiently(made, host, code) }
                 if (mine != turn) {
@@ -257,12 +309,7 @@ internal object LosslessCastHub {
                     return@launch
                 }
                 if (typed) rememberCode(made.device.id, code)
-                InAppLogger.info(TAG, "connected to TV app")
-                client = made
-                observer?.onTvConnected()
-                val chosen = choice
-                choice = null
-                chosen?.onConnected?.invoke()
+                accept(made)
             } catch (needed: LosslessCastCodeException) {
                 if (mine != turn) return@launch
                 val saved = savedCode(needed.deviceId)
@@ -278,13 +325,45 @@ internal object LosslessCastHub {
                 if (mine != turn) return@launch
                 giveUp(
                     when (problem.reason) {
-                        LosslessCastException.Reason.Unreachable -> Res.string.player_cast_tv_unreachable
                         LosslessCastException.Reason.Locked -> Res.string.player_cast_tv_locked
                         LosslessCastException.Reason.Outdated -> Res.string.player_cast_tv_outdated
+                        else -> Res.string.player_cast_tv_unreachable
                     },
                 )
             }
         }
+    }
+
+    // ---- the TV used last time
+    private fun rememberTv(made: LosslessCastClient) {
+        NSUserDefaults.standardUserDefaults.setObject(
+            mapOf("id" to made.device.id, "name" to made.device.name, "version" to made.version.toString()),
+            forKey = LAST_TV,
+        )
+    }
+
+    /** Connects without a question when the TV from last time is there and no other device uses it. */
+    private suspend fun connectToLastTv() {
+        val last = NSUserDefaults.standardUserDefaults.dictionaryForKey(LAST_TV) ?: return
+        val id = last["id"] as? String ?: return
+        val code = savedCode(id) ?: return
+        val version = (last["version"] as? String)?.toIntOrNull() ?: 0
+        if (version < LosslessCastClient.AUTO_VERSION || restUntil?.hasPassedNow() == false) return
+        val tv = known.firstOrNull { it.name == last["name"] } ?: return
+        val mine = ++turn
+        val made = makeClient()
+        val connected = withContext(Dispatchers.IO) {
+            try {
+                made.connect(tv.host, code, auto = true)
+                true
+            } catch (_: LosslessCastException) {
+                false
+            } catch (_: LosslessCastCodeException) {
+                false
+            }
+        }
+        if (!connected) return
+        if (mine == turn && client == null && made.device.id == id) accept(made) else made.close()
     }
 
     /** The first attempt fails at once while iOS is still asking about local network access. */
@@ -305,6 +384,7 @@ internal object LosslessCastHub {
         val old = client ?: return
         turn++
         client = null
+        restUntil = TimeSource.Monotonic.markNow() + REST_AFTER_DISCONNECT
         queued = emptyList()
         movedTo = null
         loading?.cancel()
@@ -323,6 +403,7 @@ internal object LosslessCastHub {
         val key = "/" + NSUUID().UUIDString + extensionOf(request.url)
         val direct = !isLocal(request.url)
         playsWithoutPhone = direct
+        tracks = null
         loading?.cancel()
         loading = scope.launch {
             val subtitle = request.subtitleUrl?.let { fetch(it, request.subtitleHeaders) }
@@ -394,6 +475,46 @@ internal object LosslessCastHub {
 
     fun command(vararg pairs: Pair<String, Any>) {
         client?.send(*pairs)
+    }
+
+    // ---- a newer TV app
+    private fun offerUpdateOnce() {
+        val connected = client ?: return
+        if (connected.version >= APP_VERSION || updateOffered) return
+        updateOffered = true
+        scope.launch {
+            present(
+                title = getString(Res.string.player_cast_tv_update),
+                message = getString(Res.string.player_cast_tv_update_hint),
+                buttons = listOf(getString(Res.string.player_cast_tv_update) to { updateTvApp() }),
+            )
+        }
+    }
+
+    /** The TV fetches the file from here, and Android asks there before it installs anything. */
+    private fun updateTvApp() {
+        scope.launch {
+            val app = try {
+                Res.readBytes(APP_FILE)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                InAppLogger.warn(TAG, "the TV app is missing from this build")
+                return@launch
+            }
+            val key = "/" + NSUUID().UUIDString + ".apk"
+            appUpdate = key to app
+            command("cmd" to "update", "key" to key, "sha256" to withContext(Dispatchers.IO) { sha256(app) })
+            say(Res.string.player_cast_tv_update_sent)
+        }
+    }
+
+    private fun sha256(bytes: ByteArray): String {
+        val digest = UByteArray(CC_SHA256_DIGEST_LENGTH)
+        bytes.usePinned { input ->
+            digest.usePinned { CC_SHA256(input.addressOf(0), bytes.size.convert(), it.addressOf(0)) }
+        }
+        return digest.joinToString("") { it.toString(16).padStart(2, '0') }
     }
 
     // ---- files and addresses only this phone can reach

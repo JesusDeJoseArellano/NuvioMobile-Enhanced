@@ -11,6 +11,7 @@ final class PlayerPictureInPictureParking {
         let content: UIViewController
         weak var coordinator: TabNavigationCoordinator?
         weak var player: MPVPlayerViewController?
+        var forTv = false
     }
 
     weak var appCoordinator: AppNavigationCoordinator?
@@ -23,6 +24,39 @@ final class PlayerPictureInPictureParking {
     private init() {}
 
     var hasParkedPlayer: Bool { parked != nil }
+
+    /// Parked behind the bar while the TV plays, not for Picture in Picture.
+    var isParkedForTv: Bool { parked?.forTv == true }
+
+    fileprivate weak var visibleContainer: PlayerRouteContainerViewController?
+
+    /// Closes the player screen but keeps it running, so the TV's remote and queue go on.
+    func parkForTv() -> Bool {
+        guard parked == nil,
+              let container = visibleContainer,
+              let content = container.currentContent,
+              let coordinator = container.coordinator,
+              let window = container.view.window else { return false }
+        park(content: content, of: container, coordinator: coordinator, window: window, player: nil, forTv: true)
+        TvRemoteModel.shared.isParked = true
+        NuvioTvRemote.shared.parkedChanged(parked: true)
+        return true
+    }
+
+    func restoreForTv() {
+        guard let parked, parked.forTv, let coordinator = parked.coordinator, let appCoordinator else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            appCoordinator.showParkedPlayerRoute(parked.route, in: coordinator)
+        }
+    }
+
+    private func tvParkingEnded(_ parked: Parked) {
+        guard parked.forTv else { return }
+        TvRemoteModel.shared.isParked = false
+        NuvioTvRemote.shared.parkedChanged(parked: false)
+    }
 
     func isParked(_ route: AppRoute) -> Bool { parked?.route === route }
 
@@ -43,6 +77,19 @@ final class PlayerPictureInPictureParking {
               let coordinator = container.coordinator,
               let window = container.view.window else { return false }
 
+        park(content: content, of: container, coordinator: coordinator, window: window, player: player, forTv: false)
+        InAppLogBridge.shared.info(tag: "Player/PiP", message: "player parked; browsing with PiP")
+        return true
+    }
+
+    private func park(
+        content: UIViewController,
+        of container: PlayerRouteContainerViewController,
+        coordinator: TabNavigationCoordinator,
+        window: UIWindow,
+        player: MPVPlayerViewController?,
+        forTv: Bool
+    ) {
         let host = hostView(in: window)
         (content as? RootComposeViewController)?.prepareForPictureInPictureParking()
         container.releaseContent()
@@ -50,8 +97,8 @@ final class PlayerPictureInPictureParking {
         content.view.frame = host.bounds
         content.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
-        parked = Parked(route: container.route, content: content, coordinator: coordinator, player: player)
-        player.setParkedInPictureInPicture(true)
+        parked = Parked(route: container.route, content: content, coordinator: coordinator, player: player, forTv: forTv)
+        player?.setParkedInPictureInPicture(true)
         OrientationLockCoordinator.shared.setParkedPlayerSuspension(true)
         AppKt.setPlayerParkedInPictureInPicture(parked: true)
 
@@ -61,8 +108,6 @@ final class PlayerPictureInPictureParking {
         withTransaction(transaction) {
             coordinator.setPath(coordinator.path.filter { $0.route !== route })
         }
-        InAppLogBridge.shared.info(tag: "Player/PiP", message: "player parked; browsing with PiP")
-        return true
     }
 
     func restore(player: MPVPlayerViewController, completion: @escaping (Bool) -> Void) -> Bool {
@@ -89,6 +134,7 @@ final class PlayerPictureInPictureParking {
     func unpark(route: AppRoute, into container: PlayerRouteContainerViewController) -> Bool {
         guard let parked, parked.route === route else { return false }
         self.parked = nil
+        tvParkingEnded(parked)
         container.embed(parked.content)
         (parked.content as? RootComposeViewController)?.restoreAfterPictureInPictureParking()
         OrientationLockCoordinator.shared.setParkedPlayerSuspension(false)
@@ -106,6 +152,7 @@ final class PlayerPictureInPictureParking {
     func closeParked() {
         guard let parked else { return }
         self.parked = nil
+        tvParkingEnded(parked)
         finishPendingRestore(false)
         parked.player?.pausePlayback()
         parked.player?.endPictureInPictureSession()
@@ -149,6 +196,7 @@ final class PlayerRouteContainerViewController: UIViewController {
     private var awaitsParkedContent: Bool
 
     var hasContent: Bool { content != nil }
+    var currentContent: UIViewController? { content }
 
     init(route: AppRoute, coordinator: TabNavigationCoordinator, makeContent: @escaping @MainActor () -> UIViewController) {
         self.route = route
@@ -195,6 +243,7 @@ final class PlayerRouteContainerViewController: UIViewController {
         controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         controller.didMove(toParent: self)
         content = controller
+        PlayerPictureInPictureParking.shared.visibleContainer = self
     }
 
     func releaseContent() {

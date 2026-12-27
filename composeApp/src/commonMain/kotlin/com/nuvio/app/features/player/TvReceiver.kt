@@ -9,6 +9,14 @@ internal expect object TvReceiver {
 
     /** Looks for TVs ahead of time, so that the list opens without a wait. */
     fun lookForTvs()
+
+    /** The player screen has made way for a small bar, but it is still alive. */
+    val isParked: Boolean
+
+    /** Leaves the player screen while the TV plays on. False when that isn't possible here. */
+    fun park(): Boolean
+
+    fun closeParked()
 }
 
 /**

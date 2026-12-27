@@ -31,7 +31,7 @@ internal class LosslessCastIoException(message: String) : Exception(message)
 internal class LosslessCastCodeException(val deviceId: String) : Exception("Pairing code needed")
 
 internal class LosslessCastException(val reason: Reason) : Exception(reason.name) {
-    enum class Reason { Unreachable, Locked, Outdated }
+    enum class Reason { Unreachable, Locked, Outdated, Busy }
 }
 
 /** A blocking socket, used by one reader and one writer. */
@@ -67,6 +67,22 @@ internal data class LosslessCastStatus(
     val volume: Float = 1f,
     /** The last video that played to its end. */
     val finished: String = "",
+)
+
+internal data class LosslessCastTrack(
+    val isSelected: Boolean,
+    val language: String,
+    val label: String,
+    val isForced: Boolean,
+    val format: String,
+    val channels: Int,
+)
+
+/** What the video named [key] has to choose from, in the order in which the TV counts. */
+internal data class LosslessCastTracks(
+    val key: String,
+    val audio: List<LosslessCastTrack>,
+    val text: List<LosslessCastTrack>,
 )
 
 internal object LosslessCastWire {
@@ -158,6 +174,7 @@ internal class LosslessCastClient(
     private val onStatus: (LosslessCastStatus) -> Unit,
     private val onReconnected: (LosslessCastStatus?) -> Unit,
     private val onClosed: () -> Unit,
+    private val onTracks: (LosslessCastTracks) -> Unit = {},
 ) {
     private class Link(val socket: LosslessCastSocket, val reader: LineReader, val session: String) {
         val outgoing = Channel<ByteArray>(Channel.UNLIMITED)
@@ -176,8 +193,8 @@ internal class LosslessCastClient(
         private set
 
     /** Blocks its thread for a while. Throws [LosslessCastCodeException] when a code is needed. */
-    suspend fun connect(host: String, code: String) {
-        val (found, first) = open(host, code)
+    suspend fun connect(host: String, code: String, auto: Boolean = false) {
+        val (found, first) = open(host, code, auto)
         this.code = code
         device = found
         link = first
@@ -255,6 +272,7 @@ internal class LosslessCastClient(
                             saidBye = true
                             break
                         }
+                        if (message["event"] == "tracks" && !closed) onTracks(message.toTracks())
                         if ("event" !in message && !closed) onStatus(message.toStatus())
                     }
                 } finally {
@@ -351,7 +369,7 @@ internal class LosslessCastClient(
         }
     }
 
-    private suspend fun open(host: String, code: String): Pair<LosslessCastDevice, Link> {
+    private suspend fun open(host: String, code: String, auto: Boolean = false): Pair<LosslessCastDevice, Link> {
         val socket = try {
             sockets.open(host, PORT)
         } catch (_: LosslessCastIoException) {
@@ -359,13 +377,14 @@ internal class LosslessCastClient(
         }
         var keep = false
         try {
-            socket.write(LosslessCastWire.encode("type" to "control", "code" to code, "app" to "phone"))
+            socket.write(LosslessCastWire.encode("type" to "control", "code" to code, "app" to "phone", "auto" to if (auto) 1 else 0))
             val reader = LineReader(socket)
             val hello = reader.next(SILENCE_SECONDS)
                 ?: throw LosslessCastException(LosslessCastException.Reason.Unreachable)
             val found = LosslessCastDevice(hello["id"].orEmpty(), hello["name"].orEmpty(), host)
             if (hello["ok"] != "1") {
                 if (hello["error"] == "locked") throw LosslessCastException(LosslessCastException.Reason.Locked)
+                if (hello["error"] == "busy") throw LosslessCastException(LosslessCastException.Reason.Busy)
                 throw LosslessCastCodeException(found.id)
             }
             version = hello["version"]?.toIntOrNull() ?: 1
@@ -386,9 +405,31 @@ internal class LosslessCastClient(
 
         /** Since this version the TV can go on to queued videos by itself. */
         const val QUEUE_VERSION = 5
+
+        /** Since this version the TV turns away an automatic connection while another device has it. */
+        const val AUTO_VERSION = 6
         private const val MIN_VERSION = 3
         private const val SPARE_CONNECTIONS = 3
         private const val SILENCE_SECONDS = 10
+
+        private fun Map<String, String>.toTracks() = LosslessCastTracks(
+            key = this["key"].orEmpty(),
+            audio = this["audio"].toTrackList(),
+            text = this["text"].toTrackList(),
+        )
+
+        private fun String?.toTrackList(): List<LosslessCastTrack> =
+            orEmpty().split('\n').filter { it.isNotEmpty() }.map { row ->
+                val parts = row.split('\t')
+                LosslessCastTrack(
+                    isSelected = parts[0] == "1",
+                    language = parts.getOrElse(1) { "" },
+                    label = parts.getOrElse(2) { "" },
+                    isForced = parts.getOrNull(3) == "1",
+                    format = parts.getOrElse(4) { "" },
+                    channels = parts.getOrNull(5)?.toIntOrNull() ?: 0,
+                )
+            }
 
         private fun Map<String, String>.toStatus() = LosslessCastStatus(
             key = this["key"].orEmpty(),

@@ -105,7 +105,7 @@ internal fun PlayerScreenContent(args: PlayerScreenArgs) {
     }
     val keepScreenAwake by remember(runtime) {
         derivedStateOf {
-            runtime.errorMessage == null &&
+            runtime.errorMessage == null && !TvReceiver.isParked &&
                 (runtime.playbackSnapshot.isPlaying ||
                     (runtime.shouldPlay && runtime.playbackSnapshot.isLoading))
         }

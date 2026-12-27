@@ -2223,6 +2223,12 @@ struct NativeNavContentView: View {
             }
             .zIndex(0)
 
+            if appCoordinator.isAppReady {
+                TvRemoteBar(bottomPadding: appCoordinator.isSelectedTabAtRoot ? 64 : 8)
+                    .ignoresSafeArea(.keyboard)
+                    .zIndex(0.5)
+            }
+
             AppGateComposeView(appCoordinator: appCoordinator)
                 .ignoresSafeArea(.all)
                 .allowsHitTesting(!appCoordinator.isAppReady)

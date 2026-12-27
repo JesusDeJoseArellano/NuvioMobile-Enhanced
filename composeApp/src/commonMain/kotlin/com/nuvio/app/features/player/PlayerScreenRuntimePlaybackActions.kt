@@ -239,6 +239,12 @@ internal fun PlayerScreenRuntime.resetIdentityStateIfNeeded() {
         hasScannedTextTracksOnce = false
         clearAutoSubtitleState()
         wasAutoSubtitleVolumeMuted = false
+        if (activeVideoId != null && tvPickedTracksFor == activeVideoId) {
+            // The TV went on with the languages chosen there, so this phone's defaults stay out of it.
+            trackPreferenceRestoreApplied = true
+            isUserExplicitAudioSelection = true
+            isUserExplicitSubtitleSelection = true
+        }
     }
 
     val videoIdentity = "$identity:$activeVideoId:$activeSeasonNumber:$activeEpisodeNumber"
@@ -696,6 +702,7 @@ internal fun PlayerScreenRuntime.resendAddonPlayerStateAfterSeek() {
 
 internal fun PlayerScreenRuntime.exitPlayer() {
     flushWatchProgress()
+    if (playbackSnapshot.castDeviceName != null && TvReceiver.park()) return
     playerController?.releaseForExit()
     SmartDownloadsManager.flushPendingWatchedDeletions()
     args.onBack()

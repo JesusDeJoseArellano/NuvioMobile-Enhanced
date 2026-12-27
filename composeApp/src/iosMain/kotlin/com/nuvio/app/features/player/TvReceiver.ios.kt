@@ -8,6 +8,12 @@ internal actual object TvReceiver {
     actual val connectedName: String? get() = LosslessCastHub.connectedName
 
     actual fun lookForTvs() = LosslessCastHub.lookForTvs()
+
+    actual val isParked: Boolean get() = NuvioTvRemote.isParked
+
+    actual fun park(): Boolean = NuvioTvRemote.park()
+
+    actual fun closeParked() = NuvioTvRemote.close()
 }
 
 @Composable

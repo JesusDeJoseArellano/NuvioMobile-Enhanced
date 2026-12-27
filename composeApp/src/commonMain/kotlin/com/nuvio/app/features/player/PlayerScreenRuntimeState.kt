@@ -307,6 +307,7 @@ internal class PlayerScreenRuntime(
     var tvQueue by mutableStateOf<List<TvQueuedEpisode>>(emptyList())
     var tvQueueVideoId by mutableStateOf<String?>(null)
     var tvMoveHandled = false
+    var tvPickedTracksFor: String? = null
     var stillWatchingCountdown by mutableStateOf<Int?>(null)
     var stillWatchingJob by mutableStateOf<Job?>(null)
     var stillWatchingPlaybackPaused by mutableStateOf(false)

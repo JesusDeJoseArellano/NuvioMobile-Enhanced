@@ -552,15 +552,21 @@ actual fun PlatformPlayerSurface(
 
             override fun updateNowPlayingMetadata(info: PlayerNowPlayingInfo) {
                 cast?.onNowPlaying(info)
-                super.updateNowPlayingMetadata(info)
+                if (cast?.isCasting != true) super.updateNowPlayingMetadata(info)
             }
 
+            override fun getAudioTracks(): List<AudioTrack> = cast?.audioTracks() ?: super.getAudioTracks()
+
+            override fun getSubtitleTracks(): List<SubtitleTrack> = cast?.subtitleTracks() ?: super.getSubtitleTracks()
+
             override fun selectAudioTrack(index: Int) {
+                if (cast?.selectAudio(index) == true) return
                 super.selectAudioTrack(index)
                 cast?.onTracksChosen(audioIndex = index)
             }
 
             override fun selectSubtitleTrack(index: Int) {
+                if (cast?.selectSubtitle(index) == true) return
                 super.selectSubtitleTrack(index)
                 cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = index)
             }
@@ -591,6 +597,7 @@ actual fun PlatformPlayerSurface(
             }
 
             override fun clearExternalSubtitleAndSelect(trackIndex: Int) {
+                if (cast?.selectSubtitle(trackIndex) == true) return
                 super.clearExternalSubtitleAndSelect(trackIndex)
                 cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = trackIndex)
             }
@@ -645,6 +652,7 @@ actual fun PlatformPlayerSurface(
     // Load file and set initial state
     LaunchedEffect(bridge, sourceUrl, sourceAudioUrl, sourceHeaders, clearKeys, externalSubtitles) {
         val leftOffAtMs = cast?.awaitLocalTurn()
+        if (leftOffAtMs != null) cast.currentInfo?.let(controller::updateNowPlayingMetadata)
         InAppLogger.info(
             "Player/iOS",
             "load mpv url=${InAppLogger.redactUrl(sourceUrl)} audio=${!sourceAudioUrl.isNullOrBlank()} " +

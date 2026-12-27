@@ -9,6 +9,13 @@ internal actual object TvReceiver {
     actual val connectedName: String? get() = LosslessCastHub.connectedName
 
     actual fun lookForTvs() = LosslessCastHub.searchNow()
+
+    // Android has the mini player for this.
+    actual val isParked: Boolean get() = false
+
+    actual fun park(): Boolean = false
+
+    actual fun closeParked() = Unit
 }
 
 @Composable

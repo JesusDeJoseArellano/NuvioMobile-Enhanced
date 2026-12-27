@@ -623,7 +623,8 @@ final class MPVPlayerViewController: UIViewController {
         for other in others {
             other.destroyPlayer()
         }
-        if PlayerPictureInPictureParking.shared.hasParkedPlayer {
+        if PlayerPictureInPictureParking.shared.hasParkedPlayer,
+           !PlayerPictureInPictureParking.shared.isParkedForTv {
             PlayerPictureInPictureParking.shared.closeParked()
         }
     }
@@ -1320,17 +1321,25 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     // Requests from PiP and Now Playing go to the session controller when one handles them.
+    /// While the TV plays, the lock screen's buttons belong to TvLockScreen.
+    private var systemControlsBelongToTv: Bool {
+        MainActor.assumeIsolated { TvRemoteModel.shared.playback != nil }
+    }
+
     func requestSystemPlaying(_ playing: Bool) {
+        if systemControlsBelongToTv { return }
         if systemControlHandler?.handleSetPlaying(playing: playing) == true { return }
         if playing { playPlayback() } else { pausePlayback() }
     }
 
     func requestSystemSeekTo(_ positionMs: Int64) {
+        if systemControlsBelongToTv { return }
         if systemControlHandler?.handleSeekTo(positionMs: positionMs) == true { return }
         seekToMs(positionMs)
     }
 
     func requestSystemSeekBy(_ offsetMs: Int64, exact: Bool = false) {
+        if systemControlsBelongToTv { return }
         if systemControlHandler?.handleSeekBy(offsetMs: offsetMs) == true { return }
         seekByMs(offsetMs, exact: exact)
     }
@@ -3356,7 +3365,9 @@ final class MPVPlayerBridgeCreator: NSObject, NuvioPlayerBridgeCreator {
 
     func closeParkedPictureInPicture() {
         DispatchQueue.main.async {
-            guard PlayerPictureInPictureParking.shared.hasParkedPlayer else { return }
+            // Looking for something else to watch doesn't end what plays on the TV.
+            guard PlayerPictureInPictureParking.shared.hasParkedPlayer,
+                  !PlayerPictureInPictureParking.shared.isParkedForTv else { return }
             PlayerPictureInPictureParking.shared.closeParked()
         }
     }
@@ -3367,6 +3378,7 @@ final class MPVPlayerBridgeCreator: NSObject, NuvioPlayerBridgeCreator {
 enum NuvioPlayerRegistration {
     static func register() {
         NuvioPlayerBridgeFactory.shared.registerFactory(creator: MPVPlayerBridgeCreator())
+        NuvioTvRemote.shared.register(newHost: TvRemoteHost())
         NuvioSeekPreviewRegistry.shared.registerCreator(creator: FFmpegSeekPreviewGeneratorCreator())
     }
 }

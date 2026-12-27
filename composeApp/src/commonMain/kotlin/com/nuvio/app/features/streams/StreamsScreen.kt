@@ -397,7 +397,7 @@ fun StreamsScreen(
 
         val chooseTv = rememberTvReceiverChooser()
         val connectedTv = TvReceiver.connectedName
-        ExtendedFloatingActionButton(
+        if (!TvReceiver.isParked) ExtendedFloatingActionButton( // the bar for the TV sits there
             text = {
                 Text(
                     text = if (connectedTv == null) {

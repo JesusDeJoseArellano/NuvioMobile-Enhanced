@@ -27,7 +27,11 @@ import com.nuvio.app.features.player.PlayerAudioLevel
 import com.nuvio.app.features.player.PlayerEngineController
 import com.nuvio.app.features.player.PlayerNowPlayingInfo
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
+import com.nuvio.app.features.player.AudioTrack
+import com.nuvio.app.features.player.NuvioTvRemote
+import com.nuvio.app.features.player.SubtitleTrack
 import com.nuvio.app.features.player.TvMovedOn
+import com.nuvio.app.features.player.TvRemotePlayback
 import com.nuvio.app.features.player.TvQueueItem
 import com.nuvio.app.features.streams.StreamSubtitle
 import kotlinx.coroutines.CoroutineScope
@@ -76,7 +80,27 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         if (LosslessCastHub.connectedName != null) begin()
     }
 
+    /** What the bar and the lock screen show. */
+    private fun publish(report: LosslessCastStatus = status, title: String? = null) {
+        if (!isCasting) return
+        val info = nowPlaying
+        NuvioTvRemote.show(
+            this,
+            TvRemotePlayback(
+                title = title ?: info?.title.orEmpty(),
+                subtitle = info?.subtitle.takeIf { title == null }.orEmpty(),
+                artworkUrl = info?.artworkUrl,
+                tvName = deviceName,
+                isPlaying = report.state == "playing" || report.state == "buffering",
+                positionMs = report.positionMs,
+                durationMs = report.durationMs,
+                speed = speed,
+            ),
+        )
+    }
+
     fun release() {
+        NuvioTvRemote.show(this, null)
         LosslessCastHub.detach(this, leaving = key != null)
         local = null
         key = null
@@ -121,6 +145,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
             status = report
             positionMs = report.positionMs
             paused = report.state == "paused"
+            publish()
             return
         }
         val playable = current.audioUrl.isNullOrBlank() && !current.encrypted &&
@@ -142,7 +167,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         local?.pause()
     }
 
-    private fun load(startMs: Long, keepQueue: Boolean = true) {
+    private fun load(startMs: Long, keepQueue: Boolean = true, chosen: Int? = null) {
         val current = source ?: return
         val subtitle = subtitleUrl
         pending = false
@@ -159,7 +184,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
                 durationMs = latest.durationMs,
                 speed = speed,
                 audioIndex = selectedAudio(),
-                subtitleIndex = if (subtitle == null) selectedSubtitle() else -1,
+                subtitleIndex = if (subtitle == null) chosen ?: selectedSubtitle() else -1,
                 subtitleUrl = subtitle,
                 subtitleHeaders = current.subtitles.firstOrNull { it.url == subtitle }?.headers.orEmpty(),
                 subtitleMimeType = subtitle?.let(::subtitleMimeType),
@@ -168,9 +193,9 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         )
     }
 
-    private fun selectedAudio(): Int = local?.takeUnless { localWaits }?.getAudioTracks()?.firstOrNull { it.isSelected }?.index ?: -1
+    private fun selectedAudio(): Int = tvTracks?.audio?.indexOfFirst { it.isSelected } ?: local?.takeUnless { localWaits }?.getAudioTracks()?.firstOrNull { it.isSelected }?.index ?: -1
 
-    private fun selectedSubtitle(): Int = local?.takeUnless { localWaits }?.getSubtitleTracks()?.firstOrNull { it.isSelected }?.index ?: -1
+    private fun selectedSubtitle(): Int = tvTracks?.text?.indexOfFirst { it.isSelected } ?: local?.takeUnless { localWaits }?.getSubtitleTracks()?.firstOrNull { it.isSelected }?.index ?: -1
 
     /** Called with every local report; returns what the screen should show. */
     fun onLocalSnapshot(report: PlayerPlaybackSnapshot): PlayerPlaybackSnapshot {
@@ -228,6 +253,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         val current = key ?: return
         if (status.key == current) {
             this.status = status
+            publish()
             if (status.state != "error") positionMs = status.positionMs
             when (status.state) {
                 "error" -> {
@@ -240,8 +266,8 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         } else if (hasMovedOn(status)) {
             return
         } else if (status.state == "stopped" && (this.status.state == "playing" || this.status.state == "paused")) {
-            // Someone pressed Back on the TV remote.
-            LosslessCastHub.disconnect(stopPlayback = false)
+            // Someone pressed Back on the TV remote. The TV stays connected for the next video.
+            movedOn = TvMovedOn(videoId = null, completed = false, stopped = true)
         }
     }
 
@@ -253,6 +279,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         if (playing != null) {
             movedOn = TvMovedOn(playing.id, completed = finished != null || report.finished == key, stopped = false)
             LosslessCastHub.movedTo = playing to report
+            publish(report, playing.request.title)
             return true
         }
         if (report.state != "stopped" || movedOn == null && finished == null) return false
@@ -269,8 +296,8 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         } else if (LosslessCastHub.playsWithoutPhone && status?.state == "stopped" && status.finished == current) {
             movedOn = TvMovedOn(videoId = null, completed = true, stopped = true) // it ended while this phone slept
         } else if (LosslessCastHub.playsWithoutPhone) {
-            // It went on without this phone and has finished or been stopped since.
-            LosslessCastHub.disconnect(stopPlayback = false)
+            // It went on without this phone and has been stopped since.
+            movedOn = TvMovedOn(videoId = null, completed = false, stopped = true)
         } else {
             load(positionMs)
         }
@@ -283,6 +310,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         key = null
         pending = false
         status = LosslessCastStatus()
+        NuvioTvRemote.show(this, null)
         if (!localWaits) {
             if (hadMedia && at > 0L) local?.seekTo(at)
             if (resume) local?.play()
@@ -358,6 +386,62 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
 
     fun onNowPlaying(info: PlayerNowPlayingInfo) {
         nowPlaying = info
+        if (key != null) publish()
+    }
+
+    /** What the phone's own lock screen entry should say once it plays here again. */
+    val currentInfo: PlayerNowPlayingInfo? get() = nowPlaying
+
+    // ---- audio and subtitles, as the TV lists them
+    private val tvTracks: LosslessCastTracks? get() = LosslessCastHub.tracks?.takeIf { isCasting && it.key == key }
+
+    /** Null while this phone's own player is the one to ask. */
+    fun audioTracks(): List<AudioTrack>? = tvTracks?.audio?.mapIndexed { index, track ->
+        AudioTrack(
+            index = index,
+            id = "tv-audio-$index",
+            label = listOf(track.label, formatName(track.format, track.channels))
+                .filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "Track ${index + 1}" },
+            language = track.language.ifBlank { null },
+            isSelected = track.isSelected,
+        )
+    } ?: emptyList<AudioTrack>().takeIf { isCasting && localWaits }
+
+    fun subtitleTracks(): List<SubtitleTrack>? = tvTracks?.text?.mapIndexed { index, track ->
+        SubtitleTrack(
+            index = index,
+            id = "tv-text-$index",
+            label = track.label.ifBlank { "Track ${index + 1}" },
+            language = track.language.ifBlank { null },
+            isSelected = track.isSelected,
+            isForced = track.isForced,
+        )
+    } ?: emptyList<SubtitleTrack>().takeIf { isCasting && localWaits }
+
+    /** True when the TV took care of it. */
+    fun selectAudio(index: Int): Boolean {
+        val tracks = tvTracks ?: return false
+        if (index !in tracks.audio.indices) return true
+        LosslessCastHub.tracks = tracks.copy(
+            audio = tracks.audio.mapIndexed { i, track -> track.copy(isSelected = i == index) },
+        )
+        // A separate subtitle file is the TV's last one; naming it keeps it on.
+        LosslessCastHub.command("cmd" to "tracks", "audio" to index, "text" to selectedSubtitle())
+        return true
+    }
+
+    fun selectSubtitle(index: Int): Boolean {
+        val tracks = tvTracks ?: return false
+        LosslessCastHub.tracks = tracks.copy(
+            text = tracks.text.mapIndexed { i, track -> track.copy(isSelected = i == index) },
+        )
+        if (subtitleUrl != null) {
+            subtitleUrl = null
+            load(positionMs, chosen = index)
+        } else {
+            LosslessCastHub.command("cmd" to "tracks", "audio" to selectedAudio(), "text" to index)
+        }
+        return true
     }
 
     /** The person picked other audio or subtitles; the local player has already switched. */
@@ -396,6 +480,32 @@ private fun streamingMimeType(url: String, responseHeaders: Map<String, String>,
         path.endsWith(".mpd") || "dash+xml" in type || kind == "dash" -> "application/dash+xml"
         else -> null
     }
+}
+
+private fun formatName(mimeType: String, channels: Int): String {
+    val name = when (mimeType.lowercase()) {
+        "audio/true-hd" -> "TrueHD"
+        "audio/vnd.dts" -> "DTS"
+        "audio/vnd.dts.hd", "audio/vnd.dts.hd;profile=lbr" -> "DTS-HD"
+        "audio/eac3" -> "Dolby Digital Plus"
+        "audio/eac3-joc" -> "Dolby Atmos"
+        "audio/ac3" -> "Dolby Digital"
+        "audio/flac" -> "FLAC"
+        "audio/mp4a-latm" -> "AAC"
+        "audio/opus" -> "Opus"
+        "audio/mpeg" -> "MP3"
+        "audio/raw" -> "PCM"
+        else -> ""
+    }
+    val layout = when (channels) {
+        0 -> ""
+        1 -> "Mono"
+        2 -> "Stereo"
+        6 -> "5.1"
+        8 -> "7.1"
+        else -> "$channels ch"
+    }
+    return listOf(name, layout).filter { it.isNotEmpty() }.joinToString(" ")
 }
 
 private fun subtitleMimeType(url: String): String {

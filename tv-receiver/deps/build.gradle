@@ -1,0 +1,15 @@
+repositories {
+  maven { url 'https://dl.google.com/dl/android/maven2'; metadataSources { mavenPom(); artifact() } }
+  maven { url 'https://repo1.maven.org/maven2'; metadataSources { mavenPom(); artifact() } }
+}
+configurations { app { exclude group:'org.jetbrains.kotlin'; exclude group:'com.google.guava' }; tools; aapt { transitive=false } }
+dependencies {
+  app 'androidx.media3:media3-exoplayer:1.9.0'
+  app 'androidx.media3:media3-exoplayer-hls:1.9.0'
+  app 'androidx.media3:media3-exoplayer-dash:1.9.0'
+  app 'androidx.media3:media3-ui:1.9.0'
+  tools 'com.android.tools:r8:9.5.39'
+  aapt 'com.android.tools.build:aapt2:9.5.2-16666295:linux@jar'
+}
+['app','tools','aapt'].each { c -> tasks.register('get_'+c, Copy) { from configurations[c]; into c } }
+tasks.register('tree'){ doLast { configurations.app.incoming.resolutionResult.allDependencies.each{ if(!(it instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult)) println "UNRES "+it.requested; else println it.selected.id } } }
