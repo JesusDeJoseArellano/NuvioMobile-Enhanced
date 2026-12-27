@@ -1,6 +1,9 @@
 package com.nuvio.app.features.player
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.IntSize
@@ -33,8 +36,17 @@ object PlayerOrientationPreference {
     }
 }
 
+/**
+ * Whether the player screen stays upright: until someone chooses to watch on this phone, and for as
+ * long as the video plays on the TV, when this phone is the remote.
+ */
+internal object PlayerUprightMode {
+    var upright by mutableStateOf(true)
+}
+
+/** Turns the player to landscape, unless it is [upright] or the person has turned it themselves. */
 @Composable
-expect fun LockPlayerToLandscape()
+expect fun LockPlayerToLandscape(upright: Boolean = false)
 
 @Composable
 expect fun rememberPlayerOrientationToggleSupported(): Boolean

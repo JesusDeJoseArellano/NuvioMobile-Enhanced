@@ -32,10 +32,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.roundToInt
 
 @Composable
-actual fun LockPlayerToLandscape() {
+actual fun LockPlayerToLandscape(upright: Boolean) {
     val activity = LocalContext.current.findActivity() ?: return
     if (!activity.shouldForceLandscapePlayer()) return
-    val portrait = PlayerOrientationPreference.portrait.collectAsState().value
+    val portrait = upright || PlayerOrientationPreference.portrait.collectAsState().value
     val target = if (portrait) {
         ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     } else {

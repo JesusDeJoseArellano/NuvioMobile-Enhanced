@@ -120,7 +120,15 @@ internal class PlayerScreenRuntime(
     var gestureController: PlayerGestureController? = null
 
     var controlsActivityTick by mutableStateOf(0)
-    var controlsVisible by mutableStateOf(false)
+    private var controlsShown by mutableStateOf(false)
+
+    /** This phone is the remote, so the controls stay on screen. */
+    var playsOnTv by mutableStateOf(false)
+    var controlsVisible: Boolean
+        get() = controlsShown || playsOnTv && !playerControlsLocked
+        set(value) {
+            controlsShown = value
+        }
     var showRemainingTime by mutableStateOf(false)
     var playerControlsLocked by mutableStateOf(false)
     // Live TV plays an HLS master as it is, so ExoPlayer can switch quality with the connection.

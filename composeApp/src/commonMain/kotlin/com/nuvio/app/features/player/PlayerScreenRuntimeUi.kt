@@ -750,7 +750,7 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
                 }
                 else -> null
             },
-            onOrientationToggleClick = if (orientationToggleSupported) {
+            onOrientationToggleClick = if (orientationToggleSupported && !playsOnTv) {
                 {
                     PlayerOrientationPreference.toggle()
                     controlsActivityTick += 1
@@ -970,7 +970,7 @@ private fun BoxScope.RenderPlaybackOverlays(
         metrics = metrics,
         horizontalSafePadding = horizontalSafePadding,
         onUnlock = { unlockPlayerControls() },
-        showOpeningOverlay = openingOverlayVisible,
+        showOpeningOverlay = openingOverlayVisible && !playsOnTv,
         backdropArtwork = if (isLiveTvPlayback) activeLogo?.takeIf(String::isNotBlank) ?: background ?: poster else background ?: poster,
         logo = if (isLiveTvPlayback) activeLogo else logo,
         title = if (isLiveTvPlayback) activeStreamTitle else title,

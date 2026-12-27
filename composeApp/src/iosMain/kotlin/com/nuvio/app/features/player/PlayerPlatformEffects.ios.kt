@@ -36,10 +36,16 @@ private const val preferPlayerLandscapeNotification = "NuvioPlayerPreferLandscap
 private var playerLandscapeLockCount = 0
 
 @Composable
-actual fun LockPlayerToLandscape() {
+actual fun LockPlayerToLandscape(upright: Boolean) {
+    // An iPad has room for the remote in any direction and keeps to landscape as before.
+    val staysUpright = upright && rememberPlayerOrientationToggleSupported()
     DisposableEffect(Unit) {
         playerLandscapeLockCount += 1
         if (playerLandscapeLockCount == 1) {
+            // First the direction, so that the lock doesn't turn the screen for a moment.
+            if (staysUpright) {
+                NSNotificationCenter.defaultCenter.postNotificationName(preferPlayerPortraitNotification, null)
+            }
             NSNotificationCenter.defaultCenter.postNotificationName(
                 lockPlayerToLandscapeNotification,
                 null,
@@ -57,7 +63,8 @@ actual fun LockPlayerToLandscape() {
             }
         }
     }
-    val portrait by PlayerOrientationPreference.portrait.collectAsState()
+    val turnedToPortrait by PlayerOrientationPreference.portrait.collectAsState()
+    val portrait = staysUpright || turnedToPortrait
     LaunchedEffect(portrait) {
         NSNotificationCenter.defaultCenter.postNotificationName(
             if (portrait) preferPlayerPortraitNotification else preferPlayerLandscapeNotification,

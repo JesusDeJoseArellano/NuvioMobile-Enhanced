@@ -173,6 +173,7 @@ import com.nuvio.app.features.player.SubtitleLanguageOption
 import com.nuvio.app.features.player.prepareExternalPlayerLaunch
 import com.nuvio.app.features.player.HostedPlayerRoutePlaceholder
 import com.nuvio.app.features.player.LockPlayerToLandscape
+import com.nuvio.app.features.player.PlayerUprightMode
 import com.nuvio.app.features.player.MiniPlayerController
 import com.nuvio.app.features.player.MiniPlayerHost
 import com.nuvio.app.features.player.HidePlayerSystemBars
@@ -390,7 +391,7 @@ internal fun MainAppContent(
     val hostedPlayerRoute = MiniPlayerController.hostedRoute(topPlayerRoute, miniPlayerHostEnabled)
     var streamLandscapeLoadingVisible by remember(currentRoute) { mutableStateOf(false) }
     if (currentRoute is PlayerRoute || visiblePlayerEntries > 0 || streamLandscapeLoadingVisible) {
-        LockPlayerToLandscape()
+        LockPlayerToLandscape(upright = PlayerUprightMode.upright)
         HidePlayerSystemBars()
     }
     val p2pSettingsUiState by remember {

@@ -1,7 +1,12 @@
 package com.nuvio.app.features.player
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import com.nuvio.app.features.details.MetaVideo
 import com.nuvio.app.features.player.skip.NextEpisodeInfo
 import com.nuvio.app.features.player.skip.PlayerNextEpisodeRules
@@ -40,6 +45,21 @@ internal class TvQueuedEpisode(val item: TvQueueItem, val stream: StreamItem, va
 /** Asks once per player screen, before anything is opened, unless a TV is already connected. */
 @Composable
 internal fun PlayerScreenRuntime.BindWatchPlaceChoice() {
+    val onTv by remember(this) {
+        derivedStateOf {
+            playbackSnapshot.castDeviceName != null ||
+                // Between two videos nothing is reported yet. A video the TV can't play runs here.
+                TvReceiver.connectedName != null && !initialLoadCompleted
+        }
+    }
+    SideEffect {
+        playsOnTv = onTv
+        if (!isMiniPresentation) PlayerUprightMode.upright = onTv || !watchPlaceChosen
+    }
+    DisposableEffect(this) {
+        onDispose { PlayerUprightMode.upright = true }
+    }
+
     val chooseTv = rememberTvReceiverChooser()
     LaunchedEffect(this) {
         if (watchPlaceChosen) return@LaunchedEffect
