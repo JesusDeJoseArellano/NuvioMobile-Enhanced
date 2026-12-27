@@ -6,11 +6,24 @@ import androidx.compose.runtime.Composable
 internal expect object TvReceiver {
     /** Compose state: the connected TV's name, or null. */
     val connectedName: String?
+
+    /** Looks for TVs ahead of time, so that the list opens without a wait. */
+    fun lookForTvs()
 }
 
 /**
- * Opens the list of TVs, or the connected TV's options. With an action, it runs as soon as a TV is
- * connected, which is at once when one already is.
+ * What to do once the person has chosen. [onPlayHere] adds "Play on this phone" to the list. With
+ * [onCancel], a TV that can't be reached leads back to the list, so one of the three always runs.
+ */
+internal class TvChoice(
+    val onConnected: () -> Unit,
+    val onPlayHere: (() -> Unit)? = null,
+    val onCancel: (() -> Unit)? = null,
+)
+
+/**
+ * Opens the list of TVs, or the connected TV's options. With a [TvChoice], a TV that is already
+ * connected counts as chosen.
  */
 @Composable
-internal expect fun rememberTvReceiverChooser(): (onConnected: (() -> Unit)?) -> Unit
+internal expect fun rememberTvReceiverChooser(): (TvChoice?) -> Unit

@@ -101,6 +101,7 @@ import com.nuvio.app.features.debrid.DirectDebridPlayableResult
 import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
 import com.nuvio.app.features.debrid.toastMessage
 import com.nuvio.app.features.player.PlayerSettingsRepository
+import com.nuvio.app.features.player.TvChoice
 import com.nuvio.app.features.player.TvReceiver
 import com.nuvio.app.features.player.rememberTvReceiverChooser
 import com.nuvio.app.features.servers.ServerStreams
@@ -160,7 +161,10 @@ fun StreamsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    LaunchedEffect(Unit) { com.nuvio.app.features.player.closeBackgroundPlayerForNewPlayback() }
+    LaunchedEffect(Unit) {
+        com.nuvio.app.features.player.closeBackgroundPlayerForNewPlayback()
+        TvReceiver.lookForTvs()
+    }
     val useNativeNavigation = LocalUseNativeNavigation.current
     val nativeNavigationBarHidden = LocalNativeNavigationBarHidden.current
     val uiState by StreamsRepository.uiState.collectAsStateWithLifecycle()
@@ -459,14 +463,18 @@ fun StreamsScreen(
             },
             onDownload = startStreamDownload,
             onSendToTv = { stream ->
-                chooseTv {
-                    onStreamActionOpen(
-                        stream,
-                        false,
-                        effectiveResumePositionMs,
-                        effectiveResumeProgressFraction,
-                    )
-                }
+                chooseTv(
+                    TvChoice(
+                        onConnected = {
+                            onStreamActionOpen(
+                                stream,
+                                false,
+                                effectiveResumePositionMs,
+                                effectiveResumeProgressFraction,
+                            )
+                        },
+                    ),
+                )
             },
             onOpen = { stream, openExternally ->
                 onStreamActionOpen(

@@ -171,6 +171,7 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         // A source that does not finish loading within the configured time counts as failed when
         // falling back to the next source. It has an effect only where that fallback applies.
         val startupTimeoutSeconds = playerSettingsUiState.streamAutoPlayFallbackStartupTimeoutSeconds
+        while (!watchPlaceChosen) delay(250L)
         delay(startupTimeoutSeconds * 1_000L)
         if (!initialLoadCompleted && errorMessage == null) {
             tryFallbackToNextSourceAfterError(
@@ -988,6 +989,8 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
             cancelStillWatchingPrompt()
         }
     }
+
+    BindTvQueueEffects()
 
     LaunchedEffect(isMoviePlayback, playerSettingsUiState.movieRecommendationsEnabled, playerMeta?.id, playerMeta?.moreLikeThisSource) {
         val meta = playerMeta

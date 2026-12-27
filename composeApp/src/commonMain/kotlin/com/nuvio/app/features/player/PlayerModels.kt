@@ -327,6 +327,10 @@ data class PlayerPlaybackSnapshot(
     val chapters: List<PlayerChapter> = emptyList(),
     val castAvailable: Boolean = false,
     val castDeviceName: String? = null,
+    /** The TV can be told which episodes come next, and goes on to them without this phone. */
+    val tvCanQueue: Boolean = false,
+    /** Set when the TV has left this video by itself. */
+    val tvMovedOn: TvMovedOn? = null,
     val animeEnhancement: AnimeEnhancementStatus? = null,
     val discTitles: List<PlayerDiscTitle> = emptyList(),
     val activeDiscTitleIndex: Int = -1,

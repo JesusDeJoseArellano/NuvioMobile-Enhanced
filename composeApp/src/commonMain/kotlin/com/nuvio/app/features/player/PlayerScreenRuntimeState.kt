@@ -293,6 +293,12 @@ internal class PlayerScreenRuntime(
     var nextEpisodePreloadJob by mutableStateOf<Job?>(null)
     var nextEpisodePreloadTriggered by mutableStateOf(false)
     var consecutiveAutoPlayCount by mutableStateOf(0)
+
+    /** False while the person is still being asked whether to watch on the TV or on this phone. */
+    var watchPlaceChosen by mutableStateOf(false)
+    var tvQueue by mutableStateOf<List<TvQueuedEpisode>>(emptyList())
+    var tvQueueVideoId by mutableStateOf<String?>(null)
+    var tvMoveHandled = false
     var stillWatchingCountdown by mutableStateOf<Int?>(null)
     var stillWatchingJob by mutableStateOf<Job?>(null)
     var stillWatchingPlaybackPaused by mutableStateOf(false)

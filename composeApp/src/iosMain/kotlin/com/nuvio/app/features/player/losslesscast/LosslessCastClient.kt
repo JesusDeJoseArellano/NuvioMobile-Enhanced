@@ -65,6 +65,8 @@ internal data class LosslessCastStatus(
     val durationMs: Long = 0L,
     val bufferedMs: Long = 0L,
     val volume: Float = 1f,
+    /** The last video that played to its end. */
+    val finished: String = "",
 )
 
 internal object LosslessCastWire {
@@ -167,6 +169,10 @@ internal class LosslessCastClient(
     @Volatile private var closed = false
     private var code = ""
     lateinit var device: LosslessCastDevice
+        private set
+
+    /** The version of the TV app, which decides what it understands. */
+    @Volatile var version = 0
         private set
 
     /** Blocks its thread for a while. Throws [LosslessCastCodeException] when a code is needed. */
@@ -362,7 +368,8 @@ internal class LosslessCastClient(
                 if (hello["error"] == "locked") throw LosslessCastException(LosslessCastException.Reason.Locked)
                 throw LosslessCastCodeException(found.id)
             }
-            if ((hello["version"]?.toIntOrNull() ?: 1) < MIN_VERSION) {
+            version = hello["version"]?.toIntOrNull() ?: 1
+            if (version < MIN_VERSION) {
                 throw LosslessCastException(LosslessCastException.Reason.Outdated)
             }
             keep = true
@@ -376,6 +383,9 @@ internal class LosslessCastClient(
 
     companion object {
         const val PORT = 8766
+
+        /** Since this version the TV can go on to queued videos by itself. */
+        const val QUEUE_VERSION = 5
         private const val MIN_VERSION = 3
         private const val SPARE_CONNECTIONS = 3
         private const val SILENCE_SECONDS = 10
@@ -388,6 +398,7 @@ internal class LosslessCastClient(
             durationMs = this["dur"]?.toLongOrNull() ?: 0L,
             bufferedMs = this["buffered"]?.toLongOrNull() ?: 0L,
             volume = this["volume"]?.toFloatOrNull() ?: 1f,
+            finished = this["finished"].orEmpty(),
         )
     }
 }

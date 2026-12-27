@@ -341,7 +341,9 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             trackersPrepared = true
         }
 
-        if (playerSurfaceSourceUrl != null && trackersPrepared) {
+        BindWatchPlaceChoice()
+
+        if (playerSurfaceSourceUrl != null && trackersPrepared && watchPlaceChosen) {
             key(playbackKey) {
                 val active = remember { mutableStateOf(true) }
                 DisposableEffect(Unit) {
@@ -391,6 +393,10 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                     },
                     onSnapshot = { snapshot ->
                         if (!active.value || !updatePlaybackSnapshot(snapshot, playbackKey)) return@PlatformPlayerSurface
+                        if (snapshot.tvMovedOn != null) {
+                            onTvMovedOn(snapshot.tvMovedOn)
+                            return@PlatformPlayerSurface
+                        }
                         checkAutoSubtitleRewindWatermark(snapshot.positionMs)
                         refreshAudioTracksIfChanged()
                         if (!snapshot.isLoading) initialLoadCompleted = true

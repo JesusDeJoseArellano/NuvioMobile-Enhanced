@@ -167,7 +167,7 @@ internal class PlayerCastBridge(private val hostContext: Context) {
     fun showDialog() {
         val activity = hostContext.findHostActivity() ?: return
         if (activity.isFinishing) return
-        LosslessCastHub.choose(activity, onConnected = null)
+        LosslessCastHub.choose(activity, null)
     }
 
     fun play(): Boolean {

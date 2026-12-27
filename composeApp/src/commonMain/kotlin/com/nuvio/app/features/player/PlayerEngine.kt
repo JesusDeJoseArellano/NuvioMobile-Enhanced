@@ -16,6 +16,12 @@ interface PlayerEngineController {
     fun setVideoZoom(scale: Float) {}
     fun releaseForExit() {}
     fun showCastDialog() {}
+
+    /** The episodes the TV plays after this one, all of them every time. */
+    fun setTvQueue(items: List<TvQueueItem>) {}
+
+    /** Starts the first episode of the TV's queue now. */
+    fun playNextOnTv() {}
     fun setPlaybackSpeed(speed: Float)
     fun networkSpeedBytesPerSecond(): Long? = null
     fun currentPlayerVolume(): PlayerAudioLevel = PlayerAudioLevel(

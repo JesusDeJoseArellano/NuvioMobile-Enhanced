@@ -26,6 +26,8 @@ import com.nuvio.app.features.player.PlayerAudioLevel
 import com.nuvio.app.features.player.PlayerEngineController
 import com.nuvio.app.features.player.PlayerNowPlayingInfo
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
+import com.nuvio.app.features.player.TvMovedOn
+import com.nuvio.app.features.player.TvQueueItem
 import com.nuvio.app.features.streams.StreamSubtitle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -64,6 +66,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     private var speed = 1f
     private var positionMs = 0L
     private var subtitleUrl: String? = null
+    private var movedOn: TvMovedOn? = null
     private var localTurn: Any? = null
     private val localWaits: Boolean get() = localTurn != null
 
@@ -108,6 +111,17 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     private fun begin() {
         val current = source ?: return
         deviceName = LosslessCastHub.connectedName.orEmpty()
+        movedOn = null
+        LosslessCastHub.adopt(current.url)?.let { (video, report) ->
+            // The TV went on to this one by itself, so there is nothing to load.
+            isCasting = true
+            pending = false
+            key = video.key
+            status = report
+            positionMs = report.positionMs
+            paused = report.state == "paused"
+            return
+        }
         val playable = current.audioUrl.isNullOrBlank() && !current.encrypted &&
             LosslessCastHub.canPlay(current.url, current.mimeType())
         if (!playable) {
@@ -127,7 +141,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         local?.pause()
     }
 
-    private fun load(startMs: Long) {
+    private fun load(startMs: Long, keepQueue: Boolean = true) {
         val current = source ?: return
         val subtitle = subtitleUrl
         pending = false
@@ -149,6 +163,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
                 subtitleHeaders = current.subtitles.firstOrNull { it.url == subtitle }?.headers.orEmpty(),
                 subtitleMimeType = subtitle?.let(::subtitleMimeType),
             ),
+            keepQueue,
         )
     }
 
@@ -168,12 +183,27 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
             pendingPolls++
             val ready = snapshot.durationMs > 0L || localWaits && nowPlaying != null
             if (ready && pendingPolls >= 2 || pendingPolls >= 12) {
-                load(snapshot.positionMs.takeIf { it > 0L } ?: positionMs)
+                load(snapshot.positionMs.takeIf { it > 0L } ?: positionMs, keepQueue = false)
             }
         }
         val ended = status.state == "ended"
         val duration = status.durationMs.takeIf { it > 0L } ?: snapshot.durationMs
         val position = if (ended && duration > 0L) duration else positionMs
+        movedOn?.let { move ->
+            // One last report about this video. If it ended, its position counts as reached.
+            return snapshot.copy(
+                isLoading = false,
+                isOpening = false,
+                isPlaying = false,
+                isEnded = false,
+                endedEarly = false,
+                durationMs = duration,
+                positionMs = if (move.completed && duration > 0L) duration else position,
+                castAvailable = true,
+                castDeviceName = deviceName,
+                tvMovedOn = move,
+            )
+        }
         return snapshot.copy(
             isLoading = status.state == "buffering",
             isOpening = pending,
@@ -186,6 +216,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
             playbackSpeed = speed,
             castAvailable = true,
             castDeviceName = deviceName,
+            tvCanQueue = key != null && LosslessCastHub.canQueue,
         )
     }
 
@@ -205,16 +236,37 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
                 "playing" -> paused = false
                 "paused" -> paused = true
             }
+        } else if (hasMovedOn(status)) {
+            return
         } else if (status.state == "stopped" && (this.status.state == "playing" || this.status.state == "paused")) {
             // Someone pressed Back on the TV remote.
             LosslessCastHub.disconnect(stopPlayback = false)
         }
     }
 
+    /** True when the TV plays a queued video now, or stopped after it had played one. */
+    private fun hasMovedOn(report: LosslessCastStatus): Boolean {
+        val queued = LosslessCastHub.queued
+        val finished = queued.firstOrNull { it.key == report.finished }
+        val playing = queued.firstOrNull { it.key == report.key }
+        if (playing != null) {
+            movedOn = TvMovedOn(playing.id, completed = finished != null || report.finished == key, stopped = false)
+            LosslessCastHub.movedTo = playing to report
+            return true
+        }
+        if (report.state != "stopped" || movedOn == null && finished == null) return false
+        movedOn = TvMovedOn(finished?.id, completed = finished != null || report.finished == key, stopped = true)
+        return true
+    }
+
     override fun onTvReconnected(status: LosslessCastStatus?) {
         val current = key ?: return
         if (status?.key == current && status.state != "error") {
             onTvStatus(status)
+        } else if (status != null && hasMovedOn(status)) {
+            return
+        } else if (LosslessCastHub.playsWithoutPhone && status?.state == "stopped" && status.finished == current) {
+            movedOn = TvMovedOn(videoId = null, completed = true, stopped = true) // it ended while this phone slept
         } else if (LosslessCastHub.playsWithoutPhone) {
             // It went on without this phone and has finished or been stopped since.
             LosslessCastHub.disconnect(stopPlayback = false)
@@ -266,6 +318,34 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
 
     fun retry(): Boolean = onTv { load(positionMs) }
 
+    fun setQueue(items: List<TvQueueItem>) {
+        if (!isCasting || key == null) return
+        LosslessCastHub.setQueue(
+            items.map { item ->
+                item.videoId to LosslessCastRequest(
+                    url = item.url,
+                    headers = item.headers,
+                    mimeType = streamingMimeType(item.url, item.responseHeaders, item.streamType),
+                    title = item.title,
+                    startMs = 0L,
+                    durationMs = 0L,
+                    speed = speed,
+                    audioIndex = -1,
+                    subtitleIndex = -1,
+                    subtitleUrl = null,
+                    subtitleHeaders = emptyMap(),
+                    subtitleMimeType = null,
+                )
+            },
+        )
+    }
+
+    /** Names the current video, so that a TV that has just gone on by itself doesn't skip another. */
+    fun playNext() {
+        val current = key ?: return
+        if (isCasting) LosslessCastHub.command("cmd" to "next", "after" to current)
+    }
+
     fun volume(): PlayerAudioLevel? = if (isCasting) PlayerAudioLevel(status.volume, status.volume <= 0.001f) else null
 
     fun setVolume(level: Float): PlayerAudioLevel? {
@@ -304,7 +384,9 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
 }
 
 /** Only for HLS and DASH: the TV recognises ordinary files by their contents. */
-private fun LosslessPlayerCastSource.mimeType(): String? {
+private fun LosslessPlayerCastSource.mimeType(): String? = streamingMimeType(url, responseHeaders, streamType)
+
+private fun streamingMimeType(url: String, responseHeaders: Map<String, String>, streamType: String?): String? {
     val path = url.substringBefore('?').substringBefore('#').lowercase()
     val type = responseHeaders.entries.firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value.orEmpty().lowercase()
     val kind = streamType.orEmpty().lowercase()

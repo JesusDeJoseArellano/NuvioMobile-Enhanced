@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nuvio.app.core.logging.InAppLogger
+import com.nuvio.app.features.player.TvChoice
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.resume
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -61,6 +62,9 @@ internal data class LosslessCastRequest(
     val subtitleMimeType: String?,
 )
 
+/** A video waiting on the TV. [id] is the episode, [key] the name the TV reports it by. */
+internal data class LosslessCastQueued(val id: String, val key: String, val request: LosslessCastRequest)
+
 /**
  * The connection to a TV running Lossless Caster. It outlives a single player screen, so the next
  * episode keeps playing on the TV. Everything here is called on the main thread.
@@ -83,7 +87,9 @@ internal object LosslessCastHub {
     private val scope: CoroutineScope = MainScope()
     private var observer: Observer? = null
     private var client by mutableStateOf<LosslessCastClient?>(null)
-    private var whenConnected: (() -> Unit)? = null
+    private var choice: TvChoice? = null
+    private var known: List<LosslessCastDevice> = emptyList()
+    private var looking: Job? = null
     private var turn = 0
     private var stopLater: Job? = null
     private var loading: Job? = null
@@ -96,6 +102,15 @@ internal object LosslessCastHub {
         private set
 
     val connectedName: String? get() = client?.device?.name
+
+    /** What the TV plays next, in order. */
+    var queued: List<LosslessCastQueued> = emptyList()
+        private set
+
+    /** The queued video that the TV went on to, until the player screen for it takes over. */
+    var movedTo: Pair<LosslessCastQueued, LosslessCastStatus>? = null
+
+    val canQueue: Boolean get() = playsWithoutPhone && (client?.version ?: 0) >= LosslessCastClient.QUEUE_VERSION
 
     fun attach(newObserver: Observer) {
         observer = newObserver
@@ -116,14 +131,14 @@ internal object LosslessCastHub {
 
     // ---- choosing a TV
     /**
-     * Shows the TVs, or the connected TV's options. With an action, runs it once a TV is connected.
+     * Shows the TVs, or the connected TV's options. With a choice, runs what was chosen.
      */
-    fun choose(onConnected: (() -> Unit)?) {
-        if (client != null && onConnected != null) {
-            onConnected()
+    fun choose(newChoice: TvChoice?) {
+        if (client != null && newChoice != null) {
+            newChoice.onConnected()
             return
         }
-        whenConnected = onConnected
+        choice = newChoice
         scope.launch {
             val connected = client
             if (connected == null) {
@@ -145,22 +160,64 @@ internal object LosslessCastHub {
         }
     }
 
-    private suspend fun chooseTv() {
+    /** Fills the list ahead of time. */
+    fun lookForTvs() {
+        if (client != null || looking?.isActive == true) return
+        looking = scope.launch { known = findTvs() }
+    }
+
+    private suspend fun findTvs(): List<LosslessCastDevice> {
         val finder = LosslessCastFinder {}
         finder.start()
         for (step in 1..12) { // up to three seconds, less once a TV has answered
             delay(250L)
             if (step >= 4 && finder.devices.isNotEmpty()) break
         }
-        val tvs = finder.devices
-        finder.stop()
+        return finder.devices.also { finder.stop() }
+    }
+
+    private suspend fun chooseTv(problem: StringResource? = null) {
+        looking?.join()
+        if (known.isEmpty()) known = findTvs()
+        val tvs = known
+        val current = choice
+        val message = problem ?: Res.string.player_cast_tv_none.takeIf { tvs.isEmpty() }
         present(
-            title = getString(Res.string.player_cast),
-            message = if (tvs.isEmpty()) getString(Res.string.player_cast_tv_none) else null,
+            title = getString(if (current?.onPlayHere != null) Res.string.player_cast_where else Res.string.player_cast),
+            message = message?.let { getString(it) },
             buttons = tvs.map { tv -> tv.name to { connect(tv.host) } } +
+                listOfNotNull(
+                    current?.onPlayHere?.let { playHere ->
+                        getString(Res.string.player_cast_play_here) to {
+                            choice = null
+                            playHere()
+                        }
+                    },
+                ) +
                 (getString(Res.string.player_cast_tv_address) to { askForAddress() }) +
-                (getString(Res.string.player_cast_tv_search_again) to { choose(whenConnected) }),
+                (getString(Res.string.player_cast_tv_search_again) to { startOver() }),
+            onClose = {
+                choice = null
+                current?.onCancel?.invoke()
+            },
         )
+    }
+
+    /** Back to the list, after a new search. */
+    private fun startOver(problem: StringResource? = null) {
+        known = emptyList()
+        scope.launch { chooseTv(problem) }
+    }
+
+    /** Nothing came of it. Someone who waits for an answer gets the list again. */
+    private fun giveUp(problem: StringResource? = null) {
+        if (choice?.onCancel != null) {
+            startOver(problem)
+        } else {
+            choice = null
+            known = emptyList()
+            if (problem != null) scope.launch { say(problem) }
+        }
     }
 
     private fun askForAddress() {
@@ -187,6 +244,7 @@ internal object LosslessCastHub {
                 onClosed = {
                     ifCurrent {
                         client = null
+                        queued = emptyList()
                         offered = emptyMap()
                         observer?.onTvGone(resumeHere = !playsWithoutPhone)
                     }
@@ -202,8 +260,9 @@ internal object LosslessCastHub {
                 InAppLogger.info(TAG, "connected to TV app")
                 client = made
                 observer?.onTvConnected()
-                whenConnected?.invoke()
-                whenConnected = null
+                val chosen = choice
+                choice = null
+                chosen?.onConnected?.invoke()
             } catch (needed: LosslessCastCodeException) {
                 if (mine != turn) return@launch
                 val saved = savedCode(needed.deviceId)
@@ -217,7 +276,7 @@ internal object LosslessCastHub {
                 }
             } catch (problem: LosslessCastException) {
                 if (mine != turn) return@launch
-                say(
+                giveUp(
                     when (problem.reason) {
                         LosslessCastException.Reason.Unreachable -> Res.string.player_cast_tv_unreachable
                         LosslessCastException.Reason.Locked -> Res.string.player_cast_tv_locked
@@ -246,6 +305,8 @@ internal object LosslessCastHub {
         val old = client ?: return
         turn++
         client = null
+        queued = emptyList()
+        movedTo = null
         loading?.cancel()
         if (stopPlayback) old.send("cmd" to "stop")
         old.close()
@@ -255,7 +316,10 @@ internal object LosslessCastHub {
 
     // ---- playing
     /** Starts playback and returns the name the TV will use for it in its reports. */
-    fun load(request: LosslessCastRequest): String {
+    fun load(request: LosslessCastRequest, keepQueue: Boolean = false): String {
+        val waiting = if (keepQueue) queued else emptyList()
+        queued = emptyList()
+        movedTo = null
         val key = "/" + NSUUID().UUIDString + extensionOf(request.url)
         val direct = !isLocal(request.url)
         playsWithoutPhone = direct
@@ -270,32 +334,62 @@ internal object LosslessCastHub {
                 if (!direct) put(key) { position -> openLocalContent(request.url, request.headers, position) }
                 if (subtitle != null) put(subtitleKey) { position -> BytesContent(subtitle, position) }
             }
-            val fields = mutableListOf<Pair<String, Any>>(
-                "cmd" to "load",
-                "key" to key,
-                "title" to request.title,
-                "start" to request.startMs,
-                "live" to 0,
-                "offset" to 0,
-                "duration" to request.durationMs,
-                "fps" to 0,
-                "how" to if (direct) "Original stream, untouched" else "Original file, untouched",
-                "previous" to 0,
-                "next" to 0,
-                "rate" to request.speed,
-                "audio" to request.audioIndex,
-                "text" to if (subtitle != null) -1 else request.subtitleIndex,
-                "sub" to subtitleKey,
-            )
-            request.mimeType?.let { fields += "mime" to it }
-            if (subtitle != null) request.subtitleMimeType?.let { fields += "submime" to it }
-            if (direct) {
-                fields += "url" to request.url
-                fields += "headers" to LosslessCastWire.text(request.headers.toList())
-            }
-            command(*fields.toTypedArray())
+            sendVideo("load", key, request, direct, subtitleKey)
+            waiting.forEach(::enqueue) // a new video empties the TV's queue
         }
         return key
+    }
+
+    private fun sendVideo(cmd: String, key: String, request: LosslessCastRequest, direct: Boolean, subtitleKey: String) {
+        val fields = mutableListOf<Pair<String, Any>>(
+            "cmd" to cmd,
+            "key" to key,
+            "title" to request.title,
+            "start" to request.startMs,
+            "live" to 0,
+            "offset" to 0,
+            "duration" to request.durationMs,
+            "fps" to 0,
+            "how" to if (direct) "Original stream, untouched" else "Original file, untouched",
+            "previous" to 0,
+            "next" to 0,
+            "rate" to request.speed,
+            "audio" to request.audioIndex,
+            "text" to if (subtitleKey.isNotEmpty()) -1 else request.subtitleIndex,
+            "sub" to subtitleKey,
+        )
+        request.mimeType?.let { fields += "mime" to it }
+        if (subtitleKey.isNotEmpty()) request.subtitleMimeType?.let { fields += "submime" to it }
+        if (direct) {
+            fields += "url" to request.url
+            fields += "headers" to LosslessCastWire.text(request.headers.toList())
+        }
+        command(*fields.toTypedArray())
+    }
+
+    /** Tells the TV what comes next. What it already has stays as it is. */
+    fun setQueue(items: List<Pair<String, LosslessCastRequest>>) {
+        if (!canQueue) return
+        if (queued.map { it.id } != items.take(queued.size).map { it.first }) {
+            queued = emptyList()
+            command("cmd" to "unqueue")
+        }
+        items.drop(queued.size).forEach { (id, request) ->
+            enqueue(LosslessCastQueued(id, "/" + NSUUID().UUIDString + extensionOf(request.url), request))
+        }
+    }
+
+    private fun enqueue(item: LosslessCastQueued) {
+        queued = queued + item
+        sendVideo("queue", item.key, item.request, direct = true, subtitleKey = "")
+    }
+
+    /** The screen for a video that the TV started by itself: what came before it in the queue is over. */
+    fun adopt(url: String): Pair<LosslessCastQueued, LosslessCastStatus>? {
+        val moved = movedTo?.takeIf { it.first.request.url == url } ?: return null
+        movedTo = null
+        queued = queued.drop(queued.indexOfFirst { it.key == moved.first.key } + 1)
+        return moved
     }
 
     fun command(vararg pairs: Pair<String, Any>) {
@@ -378,14 +472,14 @@ internal object LosslessCastHub {
     suspend fun say(message: StringResource) =
         present(title = getString(Res.string.player_cast), message = getString(message), buttons = emptyList())
 
-    private fun present(title: String, message: String?, buttons: List<Pair<String, () -> Unit>>) {
+    private fun present(title: String, message: String?, buttons: List<Pair<String, () -> Unit>>, onClose: () -> Unit = {}) {
         val alert = UIAlertController.alertControllerWithTitle(title, message, UIAlertControllerStyleAlert)
         buttons.forEach { (name, action) ->
             alert.addAction(UIAlertAction.actionWithTitle(name, UIAlertActionStyleDefault) { action() })
         }
         scope.launch {
             val close = if (buttons.isEmpty()) Res.string.action_ok else Res.string.action_cancel
-            alert.addAction(UIAlertAction.actionWithTitle(getString(close), UIAlertActionStyleCancel, null))
+            alert.addAction(UIAlertAction.actionWithTitle(getString(close), UIAlertActionStyleCancel) { onClose() })
             topViewController()?.presentViewController(alert, animated = true, completion = null)
         }
     }
@@ -393,11 +487,11 @@ internal object LosslessCastHub {
     private suspend fun ask(title: String, keyboard: Long, onAnswer: (String) -> Unit) {
         val alert = UIAlertController.alertControllerWithTitle(title, null, UIAlertControllerStyleAlert)
         alert.addTextFieldWithConfigurationHandler { field -> field?.keyboardType = keyboard }
-        alert.addAction(UIAlertAction.actionWithTitle(getString(Res.string.action_cancel), UIAlertActionStyleCancel, null))
+        alert.addAction(UIAlertAction.actionWithTitle(getString(Res.string.action_cancel), UIAlertActionStyleCancel) { giveUp() })
         alert.addAction(
             UIAlertAction.actionWithTitle(getString(Res.string.action_ok), UIAlertActionStyleDefault) {
                 val text = (alert.textFields?.firstOrNull() as? UITextField)?.text?.trim().orEmpty()
-                if (text.isNotEmpty()) onAnswer(text)
+                if (text.isNotEmpty()) onAnswer(text) else giveUp()
             },
         )
         topViewController()?.presentViewController(alert, animated = true, completion = null)

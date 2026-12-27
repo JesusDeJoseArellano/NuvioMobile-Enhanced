@@ -7,12 +7,17 @@ import com.nuvio.app.features.player.losslesscast.LosslessCastHub
 
 internal actual object TvReceiver {
     actual val connectedName: String? get() = LosslessCastHub.connectedName
+
+    actual fun lookForTvs() = LosslessCastHub.searchNow()
 }
 
 @Composable
-internal actual fun rememberTvReceiverChooser(): (onConnected: (() -> Unit)?) -> Unit {
+internal actual fun rememberTvReceiverChooser(): (TvChoice?) -> Unit {
     val context = LocalContext.current
     return remember(context) {
-        { onConnected -> context.findHostActivity()?.let { LosslessCastHub.choose(it, onConnected) } }
+        { choice ->
+            val activity = context.findHostActivity()
+            if (activity != null) LosslessCastHub.choose(activity, choice) else choice?.onPlayHere?.invoke()
+        }
     }
 }

@@ -14,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nuvio.app.core.logging.InAppLogger
+import com.nuvio.app.features.player.TvChoice
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -74,7 +75,7 @@ internal object LosslessCastHub {
     private var observer: Observer? = null
     private var devices: List<LosslessCastDevice> = emptyList()
     private var client by mutableStateOf<LosslessCastClient?>(null)
-    private var whenConnected: (() -> Unit)? = null
+    private var choice: TvChoice? = null
     private var turn = 0
 
     /** True when the TV streams by itself, so this phone may leave. */
@@ -100,7 +101,7 @@ internal object LosslessCastHub {
         if (leaving && !playsWithoutPhone) main.postDelayed(stop, STOP_DELAY_MS) // cancelled if another player opens
     }
 
-    private fun searchNow() {
+    fun searchNow() {
         searches.execute {
             val found = runCatching { LosslessCastClient.discover(broadcastAddresses()) }.getOrDefault(emptyList())
             main.post {
@@ -121,15 +122,15 @@ internal object LosslessCastHub {
 
     // ---- choosing a TV
     /**
-     * Shows the TVs, or the connected TV's options. With an action, runs it once a TV is connected.
+     * Shows the TVs, or the connected TV's options. With a choice, runs what was chosen.
      */
-    fun choose(activity: Activity, onConnected: (() -> Unit)?) {
+    fun choose(activity: Activity, newChoice: TvChoice?) {
         val connected = client
-        if (connected != null && onConnected != null) {
-            onConnected()
+        if (connected != null && newChoice != null) {
+            newChoice.onConnected()
             return
         }
-        whenConnected = onConnected
+        choice = newChoice
         if (connected != null) {
             AlertDialog.Builder(activity)
                 .setTitle(text(Res.string.player_cast_casting_to, connected.device.name))
@@ -152,11 +153,19 @@ internal object LosslessCastHub {
 
     private fun chooseFrom(activity: Activity, tvs: List<LosslessCastDevice>) {
         if (activity.isFinishing || activity.isDestroyed) return
+        val current = choice
+        val playHere = current?.onPlayHere
         val names = tvs.map { it.name } +
             text(Res.string.player_cast_tv_address) +
-            text(Res.string.player_cast_tv_search_again)
+            text(Res.string.player_cast_tv_search_again) +
+            listOfNotNull(playHere?.let { text(Res.string.player_cast_play_here) })
+        val title = when {
+            tvs.isEmpty() -> Res.string.player_cast_tv_none
+            playHere != null -> Res.string.player_cast_where
+            else -> Res.string.player_cast
+        }
         AlertDialog.Builder(activity)
-            .setTitle(text(if (tvs.isEmpty()) Res.string.player_cast_tv_none else Res.string.player_cast))
+            .setTitle(text(title))
             .setItems(names.toTypedArray()) { _, which ->
                 when {
                     which < tvs.size -> connect(activity, tvs[which].host, tvs[which].id)
@@ -165,13 +174,28 @@ internal object LosslessCastHub {
                         Res.string.player_cast_tv_address_hint,
                         InputType.TYPE_CLASS_PHONE,
                     ) { connect(activity, it, null) }
+                    which == tvs.size + 1 -> startOver(activity)
                     else -> {
-                        devices = emptyList()
-                        choose(activity, whenConnected)
+                        choice = null
+                        playHere?.invoke()
                     }
                 }
             }
+            .setOnCancelListener {
+                choice = null
+                current?.onCancel?.invoke()
+            }
             .show()
+    }
+
+    private fun startOver(activity: Activity) {
+        devices = emptyList()
+        choose(activity, choice)
+    }
+
+    /** Nothing came of it. Someone who waits for an answer gets the list again. */
+    private fun giveUp(activity: Activity) {
+        if (choice?.onCancel != null) startOver(activity) else choice = null
     }
 
     private fun ask(activity: Activity, title: StringResource, type: Int, onAnswer: (String) -> Unit) {
@@ -183,9 +207,11 @@ internal object LosslessCastHub {
             .setTitle(text(title))
             .setView(box)
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                field.text.toString().trim().takeIf { it.isNotEmpty() }?.let(onAnswer)
+                val answer = field.text.toString().trim()
+                if (answer.isEmpty()) giveUp(activity) else onAnswer(answer)
             }
-            .setNegativeButton(android.R.string.cancel, null)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> giveUp(activity) }
+            .setOnCancelListener { giveUp(activity) }
             .show()
         field.requestFocus()
     }
@@ -208,8 +234,9 @@ internal object LosslessCastHub {
                     made.listener = listenerFor(made)
                     client = made
                     observer?.onTvConnected()
-                    whenConnected?.invoke()
-                    whenConnected = null
+                    val chosen = choice
+                    choice = null
+                    chosen?.onConnected?.invoke()
                     return@post
                 }
                 when (val problem = result.exceptionOrNull()) {
@@ -226,18 +253,23 @@ internal object LosslessCastHub {
                             ) { answer -> connect(activity, host, problem.deviceId, answer.filter(Char::isDigit)) }
                         }
                     }
-                    is LosslessCastException -> toast(
-                        app,
+                    is LosslessCastException -> failed(
+                        activity,
                         when (problem.reason) {
                             LosslessCastException.Reason.Unreachable -> Res.string.player_cast_tv_unreachable
                             LosslessCastException.Reason.Locked -> Res.string.player_cast_tv_locked
                             LosslessCastException.Reason.Outdated -> Res.string.player_cast_tv_outdated
                         },
                     )
-                    else -> toast(app, Res.string.player_cast_tv_unreachable)
+                    else -> failed(activity, Res.string.player_cast_tv_unreachable)
                 }
             }
         }
+    }
+
+    private fun failed(activity: Activity, why: StringResource) {
+        toast(activity.applicationContext, why)
+        giveUp(activity)
     }
 
     private fun listenerFor(made: LosslessCastClient) = object : LosslessCastListener {

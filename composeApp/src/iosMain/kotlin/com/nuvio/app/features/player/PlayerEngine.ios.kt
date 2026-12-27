@@ -596,7 +596,20 @@ actual fun PlatformPlayerSurface(
             }
 
             override fun showCastDialog() {
-                if (cast != null) LosslessCastHub.choose(onConnected = null)
+                if (cast != null) LosslessCastHub.choose(null)
+            }
+
+            override fun setTvQueue(items: List<TvQueueItem>) {
+                cast?.setQueue(
+                    items.map { item ->
+                        val source = moveUrlCredentialsToHeader(item.url, item.headers)
+                        item.copy(url = source.url, headers = source.headers)
+                    },
+                )
+            }
+
+            override fun playNextOnTv() {
+                cast?.playNext()
             }
         }
     }
