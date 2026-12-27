@@ -192,7 +192,49 @@ internal fun PlayerControlsShell(
     onWake: () -> Unit = {},
     titleLogo: String? = null,
     showTitleLogo: Boolean = false,
+    tvRemote: TvRemoteInfo? = null,
 ) {
+    if (tvRemote != null && !foldLayout) {
+        TvRemoteControls(
+            tv = tvRemote,
+            title = title,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            episodeTitle = episodeTitle,
+            releaseInfo = releaseInfo,
+            playbackSnapshot = playbackSnapshot,
+            displayedPositionMs = displayedPositionMs,
+            metrics = metrics,
+            showRemainingTime = showRemainingTime,
+            onRuntimeClick = onRuntimeClick,
+            skipBackwardSeconds = skipBackwardSeconds,
+            skipForwardSeconds = skipForwardSeconds,
+            chapters = chapters,
+            speedPickerVisible = speedPickerVisible,
+            onBack = onBack,
+            onCastClick = onCastClick,
+            onTogglePlayback = onTogglePlayback,
+            onSeekBack = onSeekBack,
+            onSeekForward = onSeekForward,
+            onScrubChange = onScrubChange,
+            onScrubFinished = onScrubFinished,
+            onTimelineTouchChange = onTimelineTouchChange,
+            onSubtitleClick = onSubtitleClick,
+            onAudioClick = onAudioClick,
+            onNextEpisodeClick = onNextEpisodeClick,
+            onEpisodesClick = onEpisodesClick,
+            onSpeedClick = onSpeedClick,
+            onSpeedSelected = onSpeedSelected,
+            onSpeedPickerDismiss = onSpeedPickerDismiss,
+            onSourcesClick = onSourcesClick,
+            onChaptersClick = onChaptersClick,
+            onPartyClick = onPartyClick,
+            onInfoClick = onInfoClick,
+            onLockToggle = onLockToggle,
+            modifier = modifier,
+        )
+        return
+    }
     if (foldLayout) {
         FoldControls(
             title = title,
@@ -927,7 +969,7 @@ private fun SideControlButton(
 }
 
 @Composable
-private fun SkipStepIcon(seconds: Int, forward: Boolean, size: Dp) {
+internal fun SkipStepIcon(seconds: Int, forward: Boolean, size: Dp) {
     val numbered = when (seconds) {
         5 -> if (forward) Icons.Rounded.Forward5 else Icons.Rounded.Replay5
         10 -> if (forward) Icons.Rounded.Forward10 else Icons.Rounded.Replay10

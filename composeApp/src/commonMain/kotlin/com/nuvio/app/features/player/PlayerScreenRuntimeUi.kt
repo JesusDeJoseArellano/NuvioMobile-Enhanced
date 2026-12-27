@@ -906,6 +906,13 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
             seekPreview = seekPreview,
             onTimelineTouchChange = { touching -> isTouchingTimeline = touching },
             foldLayout = folded,
+            tvRemote = if (playsOnTv && layoutSize.height > layoutSize.width) {
+                TvRemoteInfo(
+                    name = playbackSnapshot.castDeviceName ?: TvReceiver.connectedName.orEmpty(),
+                    volume = playerController?.currentPlayerVolume()?.fraction ?: 1f,
+                    onVolumeChange = { level -> playerController?.setPlayerVolume(level) },
+                )
+            } else null,
             gestureController = gestureController,
             onWake = {
                 controlsVisible = true

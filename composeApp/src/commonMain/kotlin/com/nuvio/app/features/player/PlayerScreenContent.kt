@@ -162,6 +162,8 @@ internal fun PlayerScreenContent(args: PlayerScreenArgs) {
             playerTimelineBottomInsets(metrics).asPaddingValues().calculateBottomPadding() +
                 72.dp + PlayerSliderOverlayGap
         }
+        // The remote's tools are taller than the player's one row of buttons.
+        if (runtime.playsOnTv) runtime.overlayBottomPadding += 140.dp
         runtime.sideGestureSystemEdgeExclusionPx = with(density) {
             PlayerSideGestureSystemEdgeExclusion.toPx()
         }
