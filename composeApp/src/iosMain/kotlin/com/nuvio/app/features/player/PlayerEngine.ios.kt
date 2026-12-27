@@ -43,6 +43,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import nuvio.composeapp.generated.resources.Res
@@ -595,7 +596,7 @@ actual fun PlatformPlayerSurface(
             }
 
             override fun showCastDialog() {
-                if (cast != null) LosslessCastHub.showDialog()
+                if (cast != null) LosslessCastHub.choose(onConnected = null)
             }
         }
     }
@@ -630,6 +631,7 @@ actual fun PlatformPlayerSurface(
 
     // Load file and set initial state
     LaunchedEffect(bridge, sourceUrl, sourceAudioUrl, sourceHeaders, clearKeys, externalSubtitles) {
+        val leftOffAtMs = cast?.awaitLocalTurn()
         InAppLogger.info(
             "Player/iOS",
             "load mpv url=${InAppLogger.redactUrl(sourceUrl)} audio=${!sourceAudioUrl.isNullOrBlank()} " +
@@ -663,7 +665,14 @@ actual fun PlatformPlayerSurface(
             subtitlesJson = encodeExternalSubtitlesForBridge(externalSubtitles),
             lavfOptions = lavfOptions,
         )
-        if (playWhenReady && cast?.isCasting != true) {
+        if (leftOffAtMs != null && leftOffAtMs > 0L) {
+            withTimeoutOrNull(20_000L) {
+                while (bridge.getDurationMs() <= 0L) delay(100L)
+            }
+            bridge.seekTo(leftOffAtMs)
+        }
+        // A video that was only ever on the TV waits here, paused, instead of starting on the phone.
+        if (playWhenReady && leftOffAtMs == null && cast?.isCasting != true) {
             InAppLogger.debug("Player/iOS", "initial play requested")
             bridge.play()
         } else {

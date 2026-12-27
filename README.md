@@ -86,7 +86,7 @@ Everything below is added on top of upstream Nuvio Mobile. Features that upstrea
 | **Tap-to-seek on the timeline** — tap anywhere on the progress bar to jump there. | — | Always on |
 | **Volume Boost** — volume can be boosted past 100% | Swipe up all the way past 100% | Always on |
 | **Stream Quality Chooser** — add quality indicator and ability to choose quality on HLS stream whenever available, in both the legacy and the new control layout | Player screen overlay | Best quality supported by hardware |
-| **Cast to Lossless Caster** — the Cast button finds TVs running the Lossless Caster app, which plays original MKV files, DTS and TrueHD audio and built-in subtitles that Google Cast can't. The TV streams directly, so the phone can be put away. Pair once with the code shown on the TV. | Player screen overlay → **Cast** | — |
+| **Send to TV** — plays on a TV running the Lossless Caster app, with original MKV files, DTS and TrueHD audio and built-in subtitles. Long-press a source and choose **Send to TV**, or connect first and tap any source; the video opens on the TV without playing on the phone. The TV streams directly, so the phone can be put away. Replaces Chromecast. | Source list → **Send to TV**, or the player's **Cast** button | — |
 | **Info Button** — add playback info button to show currently playing video and audio information, in both the legacy and the new control layout | Player screen overlay | — |
 | **Picture in Picture button** — enter PiP straight from the player overlay, in both the legacy and the new control layout. | Player screen overlay | — |
 | **Gesture readouts** — swiping shows the seek target and delta, and the volume/brightness percentage, in the new control layout as well. | — | Always on |

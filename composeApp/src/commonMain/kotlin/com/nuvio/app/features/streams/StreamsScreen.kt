@@ -34,6 +34,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
@@ -87,6 +89,7 @@ import com.nuvio.app.features.downloads.DownloadsRepository
 import com.nuvio.app.features.details.MetaScreenSettingsRepository
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import coil3.compose.AsyncImage
 import com.nuvio.app.core.ui.nuvioSafeBottomPadding
@@ -98,6 +101,8 @@ import com.nuvio.app.features.debrid.DirectDebridPlayableResult
 import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
 import com.nuvio.app.features.debrid.toastMessage
 import com.nuvio.app.features.player.PlayerSettingsRepository
+import com.nuvio.app.features.player.TvReceiver
+import com.nuvio.app.features.player.rememberTvReceiverChooser
 import com.nuvio.app.features.servers.ServerStreams
 import com.nuvio.app.features.servers.serverDownloadMessage
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
@@ -386,6 +391,33 @@ fun StreamsScreen(
             )
         }
 
+        val chooseTv = rememberTvReceiverChooser()
+        val connectedTv = TvReceiver.connectedName
+        ExtendedFloatingActionButton(
+            text = {
+                Text(
+                    text = if (connectedTv == null) {
+                        stringResource(Res.string.streams_send_to_tv)
+                    } else {
+                        stringResource(Res.string.player_cast_casting_to, connectedTv)
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            icon = {
+                Icon(
+                    imageVector = if (connectedTv == null) Icons.Rounded.Cast else Icons.Rounded.CastConnected,
+                    contentDescription = null,
+                )
+            },
+            onClick = { chooseTv(null) },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(LocalVerticalBarPadding.current)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.End))
+                .padding(16.dp),
+        )
 
         StreamActionsSheet(
             stream = streamActionsTarget,
@@ -426,6 +458,16 @@ fun StreamsScreen(
                 }
             },
             onDownload = startStreamDownload,
+            onSendToTv = { stream ->
+                chooseTv {
+                    onStreamActionOpen(
+                        stream,
+                        false,
+                        effectiveResumePositionMs,
+                        effectiveResumeProgressFraction,
+                    )
+                }
+            },
             onOpen = { stream, openExternally ->
                 onStreamActionOpen(
                     stream,
@@ -1263,6 +1305,7 @@ private fun StreamActionsSheet(
     onDismiss: () -> Unit,
     onCopyLink: (StreamItem) -> Unit,
     onDownload: (StreamItem) -> Unit,
+    onSendToTv: (StreamItem) -> Unit,
     onOpen: (StreamItem, openExternally: Boolean) -> Unit,
 ) {
     if (stream == null) return
@@ -1331,6 +1374,16 @@ private fun StreamActionsSheet(
             }
 
             NuvioBottomSheetDivider()
+            NuvioBottomSheetActionRow(
+                icon = Icons.Rounded.Cast,
+                title = stringResource(Res.string.streams_send_to_tv),
+                onClick = {
+                    coroutineScope.launch {
+                        dismissNuvioBottomSheet(sheetState = sheetState, onDismiss = onDismiss)
+                        onSendToTv(stream)
+                    }
+                },
+            )
             NuvioBottomSheetActionRow(
                 icon = Icons.Rounded.ContentCopy,
                 title = stringResource(Res.string.streams_copy_link),

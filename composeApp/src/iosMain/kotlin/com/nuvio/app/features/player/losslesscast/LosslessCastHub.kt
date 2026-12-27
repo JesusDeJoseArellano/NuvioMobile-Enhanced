@@ -2,6 +2,9 @@
 
 package com.nuvio.app.features.player.losslesscast
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.nuvio.app.core.logging.InAppLogger
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.resume
@@ -79,7 +82,8 @@ internal object LosslessCastHub {
 
     private val scope: CoroutineScope = MainScope()
     private var observer: Observer? = null
-    private var client: LosslessCastClient? = null
+    private var client by mutableStateOf<LosslessCastClient?>(null)
+    private var whenConnected: (() -> Unit)? = null
     private var turn = 0
     private var stopLater: Job? = null
     private var loading: Job? = null
@@ -98,10 +102,11 @@ internal object LosslessCastHub {
         stopLater?.cancel()
     }
 
-    fun detach(oldObserver: Observer, stopPlayback: Boolean) {
+    /** [leaving] a video that streams by itself lets it play on; anything else stops shortly. */
+    fun detach(oldObserver: Observer, leaving: Boolean) {
         if (observer !== oldObserver) return
         observer = null
-        if (!stopPlayback) return
+        if (!leaving || playsWithoutPhone) return
         stopLater = scope.launch { // cancelled if another player opens
             delay(STOP_DELAY_MS)
             loading?.cancel()
@@ -110,11 +115,19 @@ internal object LosslessCastHub {
     }
 
     // ---- choosing a TV
-    fun showDialog() {
+    /**
+     * Shows the TVs, or the connected TV's options. With an action, runs it once a TV is connected.
+     */
+    fun choose(onConnected: (() -> Unit)?) {
+        if (client != null && onConnected != null) {
+            onConnected()
+            return
+        }
+        whenConnected = onConnected
         scope.launch {
             val connected = client
             if (connected == null) {
-                choose()
+                chooseTv()
                 return@launch
             }
             present(
@@ -132,7 +145,7 @@ internal object LosslessCastHub {
         }
     }
 
-    private suspend fun choose() {
+    private suspend fun chooseTv() {
         val finder = LosslessCastFinder {}
         finder.start()
         for (step in 1..12) { // up to three seconds, less once a TV has answered
@@ -146,7 +159,7 @@ internal object LosslessCastHub {
             message = if (tvs.isEmpty()) getString(Res.string.player_cast_tv_none) else null,
             buttons = tvs.map { tv -> tv.name to { connect(tv.host) } } +
                 (getString(Res.string.player_cast_tv_address) to { askForAddress() }) +
-                (getString(Res.string.player_cast_tv_search_again) to { showDialog() }),
+                (getString(Res.string.player_cast_tv_search_again) to { choose(whenConnected) }),
         )
     }
 
@@ -189,6 +202,8 @@ internal object LosslessCastHub {
                 InAppLogger.info(TAG, "connected to TV app")
                 client = made
                 observer?.onTvConnected()
+                whenConnected?.invoke()
+                whenConnected = null
             } catch (needed: LosslessCastCodeException) {
                 if (mine != turn) return@launch
                 val saved = savedCode(needed.deviceId)

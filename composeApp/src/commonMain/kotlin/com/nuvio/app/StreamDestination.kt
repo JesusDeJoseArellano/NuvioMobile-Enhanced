@@ -34,6 +34,7 @@ import com.nuvio.app.features.streams.isLocalDownload
 import com.nuvio.app.features.p2p.P2pConsentDialog
 import com.nuvio.app.features.p2p.P2pSettingsRepository
 import com.nuvio.app.features.player.PlayerLaunch
+import com.nuvio.app.features.player.TvReceiver
 import com.nuvio.app.features.player.PlayerLaunchStore
 import com.nuvio.app.features.player.PlayerSettingsRepository
 import com.nuvio.app.features.player.SubtitleRequestExtras
@@ -1089,8 +1090,8 @@ internal fun StreamDestination(
                         stream = stream,
                         resolvedResumePositionMs = resolvedResumePositionMs,
                         resolvedResumeProgressFraction = resolvedResumeProgressFraction,
-                        forceExternal = launch.forceExternalPlayer,
-                        forceInternal = false,
+                        forceExternal = launch.forceExternalPlayer && TvReceiver.connectedName == null,
+                        forceInternal = TvReceiver.connectedName != null,
                         saveForReuse = stream != sharedStream?.stream,
                     )
                 },

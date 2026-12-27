@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,7 +28,9 @@ import com.nuvio.app.features.player.PlayerNowPlayingInfo
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
 import com.nuvio.app.features.streams.StreamSubtitle
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
@@ -42,7 +45,7 @@ internal data class LosslessPlayerCastSource(
     val initialPositionMs: Long?,
 )
 
-/** Connects one player screen to the TV. While casting, the local player stays paused and in step. */
+/** Connects one player screen to the TV. While casting, the local player stays paused or unopened. */
 internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessCastHub.Observer {
     var isCasting by mutableStateOf(false)
         private set
@@ -61,6 +64,8 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     private var speed = 1f
     private var positionMs = 0L
     private var subtitleUrl: String? = null
+    private var localTurn: Any? = null
+    private val localWaits: Boolean get() = localTurn != null
 
     fun start() {
         LosslessCastHub.attach(this)
@@ -68,7 +73,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     }
 
     fun release() {
-        LosslessCastHub.detach(this, stopPlayback = key != null)
+        LosslessCastHub.detach(this, leaving = key != null)
         local = null
         key = null
         isCasting = false
@@ -82,6 +87,22 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         subtitleUrl = null
         latest = PlayerPlaybackSnapshot()
         if (LosslessCastHub.connectedName != null) begin()
+    }
+
+    /**
+     * Keeps the local player from opening a video that plays on the TV. Returns once it should,
+     * with the position the TV had reached, or at once with null when nothing is on the TV.
+     */
+    suspend fun awaitLocalTurn(): Long? {
+        if (!isCasting) return null
+        val mine = Any()
+        localTurn = mine
+        try {
+            snapshotFlow { isCasting }.first { !it }
+        } finally {
+            if (localTurn === mine) localTurn = null
+        }
+        return positionMs
     }
 
     private fun begin() {
@@ -131,19 +152,22 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         )
     }
 
-    private fun selectedAudio(): Int = local?.getAudioTracks()?.firstOrNull { it.isSelected }?.index ?: -1
+    private fun selectedAudio(): Int = local?.takeUnless { localWaits }?.getAudioTracks()?.firstOrNull { it.isSelected }?.index ?: -1
 
-    private fun selectedSubtitle(): Int = local?.getSubtitleTracks()?.firstOrNull { it.isSelected }?.index ?: -1
+    private fun selectedSubtitle(): Int = local?.takeUnless { localWaits }?.getSubtitleTracks()?.firstOrNull { it.isSelected }?.index ?: -1
 
     /** Called with every local report; returns what the screen should show. */
-    fun onLocalSnapshot(snapshot: PlayerPlaybackSnapshot): PlayerPlaybackSnapshot {
+    fun onLocalSnapshot(report: PlayerPlaybackSnapshot): PlayerPlaybackSnapshot {
+        // Until the local player opens this video, it can only tell about an earlier one.
+        val snapshot = if (localWaits) PlayerPlaybackSnapshot() else report
         latest = snapshot
         if (!isCasting) return snapshot.copy(castAvailable = true)
         if (snapshot.isPlaying) local?.pause()
         if (pending) {
             // Give the local player a moment to say where to start and which tracks are chosen.
             pendingPolls++
-            if (snapshot.durationMs > 0L && pendingPolls >= 2 || pendingPolls >= 12) {
+            val ready = snapshot.durationMs > 0L || localWaits && nowPlaying != null
+            if (ready && pendingPolls >= 2 || pendingPolls >= 12) {
                 load(snapshot.positionMs.takeIf { it > 0L } ?: positionMs)
             }
         }
@@ -200,15 +224,17 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     }
 
     override fun onTvGone(resumeHere: Boolean) {
-        val resume = resumeHere && !paused && key != null && status.state != "ended"
         val hadMedia = key != null || pending
+        val resume = resumeHere && !paused && hadMedia && status.state != "ended"
         val at = positionMs
         key = null
         pending = false
-        isCasting = false
         status = LosslessCastStatus()
-        if (hadMedia && at > 0L) local?.seekTo(at)
-        if (resume) local?.play()
+        if (!localWaits) {
+            if (hadMedia && at > 0L) local?.seekTo(at)
+            if (resume) local?.play()
+        }
+        isCasting = false
     }
 
     // ---- controls: each returns true when the TV took care of it
@@ -223,8 +249,9 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     }
 
     fun seekTo(target: Long): Boolean = onTv {
+        if (abs(target - positionMs) < 1_000L) return@onTv // already there, such as the starting position
         positionMs = target.coerceAtLeast(0L)
-        LosslessCastHub.command("cmd" to "seek", "pos" to positionMs)
+        if (key != null) LosslessCastHub.command("cmd" to "seek", "pos" to positionMs)
     }
 
     fun seekBy(offsetMs: Long): Boolean {

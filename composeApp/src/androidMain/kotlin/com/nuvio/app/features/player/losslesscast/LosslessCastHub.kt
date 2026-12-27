@@ -10,6 +10,9 @@ import android.text.InputType
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.nuvio.app.core.logging.InAppLogger
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -55,7 +58,6 @@ internal object LosslessCastHub {
         fun onTvReconnected(status: LosslessCastStatus?)
         /** [resumeHere] is false when the TV keeps playing or someone stopped it there. */
         fun onTvGone(resumeHere: Boolean)
-        fun onTvsChanged()
     }
 
     private const val TAG = "LosslessCast"
@@ -71,7 +73,8 @@ internal object LosslessCastHub {
 
     private var observer: Observer? = null
     private var devices: List<LosslessCastDevice> = emptyList()
-    private var client: LosslessCastClient? = null
+    private var client by mutableStateOf<LosslessCastClient?>(null)
+    private var whenConnected: (() -> Unit)? = null
     private var turn = 0
 
     /** True when the TV streams by itself, so this phone may leave. */
@@ -81,7 +84,6 @@ internal object LosslessCastHub {
     private val stop = Runnable { command("cmd" to "stop") }
 
     val connectedName: String? get() = client?.device?.name
-    val hasDevices: Boolean get() = client != null || devices.isNotEmpty()
 
     fun attach(newObserver: Observer) {
         observer = newObserver
@@ -90,20 +92,19 @@ internal object LosslessCastHub {
         searchNow()
     }
 
-    fun detach(oldObserver: Observer, stopPlayback: Boolean) {
+    /** [leaving] a video that streams by itself lets it play on; anything else stops shortly. */
+    fun detach(oldObserver: Observer, leaving: Boolean) {
         if (observer !== oldObserver) return
         observer = null
         main.removeCallbacks(search)
-        if (stopPlayback) main.postDelayed(stop, STOP_DELAY_MS) // cancelled if another player opens
+        if (leaving && !playsWithoutPhone) main.postDelayed(stop, STOP_DELAY_MS) // cancelled if another player opens
     }
 
     private fun searchNow() {
         searches.execute {
             val found = runCatching { LosslessCastClient.discover(broadcastAddresses()) }.getOrDefault(emptyList())
             main.post {
-                val changed = found.map { it.id }.toSet() != devices.map { it.id }.toSet()
                 devices = found
-                if (changed) observer?.onTvsChanged()
                 if (observer != null) {
                     main.removeCallbacks(search)
                     main.postDelayed(search, SEARCH_EVERY_MS)
@@ -119,8 +120,16 @@ internal object LosslessCastHub {
             .distinct()
 
     // ---- choosing a TV
-    fun showDialog(activity: Activity, onOtherDevices: (() -> Unit)?) {
+    /**
+     * Shows the TVs, or the connected TV's options. With an action, runs it once a TV is connected.
+     */
+    fun choose(activity: Activity, onConnected: (() -> Unit)?) {
         val connected = client
+        if (connected != null && onConnected != null) {
+            onConnected()
+            return
+        }
+        whenConnected = onConnected
         if (connected != null) {
             AlertDialog.Builder(activity)
                 .setTitle(text(Res.string.player_cast_casting_to, connected.device.name))
@@ -133,15 +142,21 @@ internal object LosslessCastHub {
                 .show()
             return
         }
-        chooseFrom(activity, devices, onOtherDevices)
+        searches.execute {
+            val found = devices.ifEmpty {
+                runCatching { LosslessCastClient.discover(broadcastAddresses()) }.getOrDefault(emptyList())
+            }
+            main.post { chooseFrom(activity, found) }
+        }
     }
 
-    private fun chooseFrom(activity: Activity, tvs: List<LosslessCastDevice>, onOtherDevices: (() -> Unit)?) {
-        val names = tvs.map { "${it.name} (Lossless Caster)" } +
+    private fun chooseFrom(activity: Activity, tvs: List<LosslessCastDevice>) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val names = tvs.map { it.name } +
             text(Res.string.player_cast_tv_address) +
-            listOfNotNull(onOtherDevices?.let { text(Res.string.player_cast_other_devices) })
+            text(Res.string.player_cast_tv_search_again)
         AlertDialog.Builder(activity)
-            .setTitle(text(Res.string.player_cast))
+            .setTitle(text(if (tvs.isEmpty()) Res.string.player_cast_tv_none else Res.string.player_cast))
             .setItems(names.toTypedArray()) { _, which ->
                 when {
                     which < tvs.size -> connect(activity, tvs[which].host, tvs[which].id)
@@ -150,7 +165,10 @@ internal object LosslessCastHub {
                         Res.string.player_cast_tv_address_hint,
                         InputType.TYPE_CLASS_PHONE,
                     ) { connect(activity, it, null) }
-                    else -> onOtherDevices?.invoke()
+                    else -> {
+                        devices = emptyList()
+                        choose(activity, whenConnected)
+                    }
                 }
             }
             .show()
@@ -190,6 +208,8 @@ internal object LosslessCastHub {
                     made.listener = listenerFor(made)
                     client = made
                     observer?.onTvConnected()
+                    whenConnected?.invoke()
+                    whenConnected = null
                     return@post
                 }
                 when (val problem = result.exceptionOrNull()) {

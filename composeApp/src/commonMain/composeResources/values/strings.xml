@@ -3076,8 +3076,8 @@
     <string name="player_cast">Cast</string>
     <string name="player_cast_casting_to">Casting to %1$s</string>
     <string name="player_cast_stream_unsupported">This stream can't be cast, so it keeps playing on this device.</string>
-    <string name="player_cast_playback_failed">The Cast device couldn't play this stream. Playback continues on this device.</string>
-    <string name="player_cast_other_devices">Chromecast and other devices</string>
+    <string name="player_cast_playback_failed">The TV couldn't play this stream. Playback continues on this device.</string>
+    <string name="streams_send_to_tv">Send to TV</string>
     <string name="player_cast_tv_address">Enter the TV's IP address</string>
     <string name="player_cast_tv_address_hint">IP address shown in Lossless Caster</string>
     <string name="player_cast_tv_none">No TV found yet. Open Lossless Caster on your TV, then search again.</string>
