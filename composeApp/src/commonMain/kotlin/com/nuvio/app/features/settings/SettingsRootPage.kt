@@ -30,6 +30,8 @@ import com.nuvio.app.AppLoadingProfileAvatar
 import com.nuvio.app.core.ui.accentBrush
 import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.core.ui.themePalette
+import com.nuvio.app.core.auth.AuthRepository
+import com.nuvio.app.core.auth.isAnonymous
 import com.nuvio.app.features.profiles.ProfileRepository
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Groups
@@ -51,19 +53,24 @@ internal fun LazyListScope.settingsRootContent(
             SettingsProfileCard(isTablet = isTablet, onClick = onSwitchProfileClick)
         }
     }
+    // Without an account the page would only offer a sign-in that starts by erasing this phone's data.
+    val showAccount = !AuthRepository.state.value.isAnonymous
     SettingsCategory.entries.filter { category == null || it == category }.forEach { group ->
+        if (group == SettingsCategory.You && !showAccount && onWatchPartyClick == null) return@forEach
         item(key = group.name) {
             SettingsGroup(isTablet = isTablet) {
                 when (group) {
                     SettingsCategory.You -> {
-                        SettingsPageRow(
-                            page = SettingsPage.Account,
-                            description = Res.string.compose_settings_root_account_description,
-                            isTablet = isTablet,
-                            onPageClick = onPageClick,
-                        )
+                        if (showAccount) {
+                            SettingsPageRow(
+                                page = SettingsPage.Account,
+                                description = Res.string.compose_settings_root_account_description,
+                                isTablet = isTablet,
+                                onPageClick = onPageClick,
+                            )
+                        }
                         if (onWatchPartyClick != null) {
-                            SettingsGroupDivider(isTablet = isTablet)
+                            if (showAccount) SettingsGroupDivider(isTablet = isTablet)
                             SettingsNavigationRow(
                                 title = stringResource(Res.string.party_title),
                                 description = stringResource(Res.string.party_settings_description),

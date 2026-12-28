@@ -83,7 +83,6 @@ fun ProfileSelectionScreen(
     interactionEnabled: Boolean = true,
     activeProfileIndex: Int? = null,
     contentVisible: Boolean = true,
-    onSignInWithAccount: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     startupUnlockProfileIndex: Int? = null,
 ) {
@@ -368,21 +367,6 @@ fun ProfileSelectionScreen(
                         color = if (isEditMode) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                if (onSignInWithAccount != null) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = stringResource(Res.string.settings_account_sign_in_with_account),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .graphicsLayer { alpha = manageAlpha.value }
-                            .clip(RoundedCornerShape(24.dp))
-                            .clickable(enabled = interactionEnabled, onClick = onSignInWithAccount)
-                            .padding(horizontal = 24.dp, vertical = 10.dp),
                     )
                 }
 

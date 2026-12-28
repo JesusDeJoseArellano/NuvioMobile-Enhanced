@@ -47,6 +47,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nuvio.app.core.auth.AuthRepository
+import com.nuvio.app.core.auth.isAnonymous
 import com.nuvio.app.core.ui.NuvioTokens
 import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.features.p2p.P2pSettingsRepository
@@ -1184,6 +1186,10 @@ internal fun settingsSearchEntries(
         )
     }
 
+    // The account page isn't offered while the app is used without an account.
+    if (AuthRepository.state.value.isAnonymous) {
+        entries.removeAll { (it.target as? SettingsSearchTarget.Page)?.page == SettingsPage.Account }
+    }
     return entries
 }
 

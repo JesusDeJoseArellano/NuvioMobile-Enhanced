@@ -86,6 +86,7 @@ object ProfileRepository {
     private val log = Logger.withTag("ProfileRepository")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val profileCreationMutex = Mutex()
+    private val guestProfileMutex = Mutex()
     private fun localizedString(resource: StringResource): String = runBlocking { getString(resource) }
 
     private val _state = MutableStateFlow(ProfileState())
@@ -187,6 +188,18 @@ object ProfileRepository {
     /** A new account has no profile record on the server until one is saved. TV and web show this one too. */
     private suspend fun defaultPrimaryProfile() =
         NuvioProfile(profileIndex = 1, name = getString(Res.string.profile_label_number, 1))
+
+    /** Without an account there is nothing to ask about, so the one profile the app needs is made here. */
+    suspend fun ensureGuestProfile() {
+        // Finishes even when the new profile itself restarts the caller, so it is always saved.
+        withContext(NonCancellable) {
+            guestProfileMutex.withLock {
+                if (!AuthRepository.state.value.isAnonymous || _state.value.profiles.isNotEmpty()) return@withLock
+                val profile = defaultPrimaryProfile()
+                createProfile(name = profile.name, avatarColorHex = profile.avatarColorHex)
+            }
+        }
+    }
 
     suspend fun preload(profileIndex: Int) {
         coroutineScope {
