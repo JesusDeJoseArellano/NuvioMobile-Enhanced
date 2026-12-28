@@ -32,6 +32,8 @@ import com.nuvio.app.core.ui.collectAfterPlayback
 import com.nuvio.app.core.ui.trimImageMemoryForPlayback
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
 import com.nuvio.app.features.autosync.AutoSyncMpvEngineController
+import com.nuvio.app.features.autosync.AutoSyncSyncedSubtitle
+import com.nuvio.app.features.autosync.toTvTiming
 import com.nuvio.app.features.audiosync.AudioSyncNativeRegistry
 import com.nuvio.app.features.audiosync.createIosAudioSyncFallback
 import com.nuvio.app.features.autosync.IosAutoSyncMpvPlatform
@@ -39,6 +41,7 @@ import com.nuvio.app.features.player.losslesscast.LosslessCastHub
 import com.nuvio.app.features.player.losslesscast.LosslessPlayerCast
 import com.nuvio.app.features.player.losslesscast.LosslessPlayerCastOverlay
 import com.nuvio.app.features.player.losslesscast.LosslessPlayerCastSource
+import com.nuvio.app.features.player.skip.TvSkip
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlinx.coroutines.delay
@@ -509,6 +512,7 @@ actual fun PlatformPlayerSurface(
                     sourceUrl = sourceUrl,
                     sourceHeaders = sanitizedSourceHeaders,
                     getSubtitleHeaders = subtitleHeaders,
+                    cast = cast,
                 )
             },
             canUseAudioFallback = { AudioSyncNativeRegistry.bridge != null },
@@ -566,7 +570,11 @@ actual fun PlatformPlayerSurface(
             }
 
             override fun selectSubtitleTrack(index: Int) {
-                if (cast?.selectSubtitle(index) == true) return
+                if (cast?.selectSubtitle(index) == true) {
+                    autoSyncCoordinator.cancel()
+                    AutoSyncSyncedSubtitle.clear()
+                    return
+                }
                 super.selectSubtitleTrack(index)
                 cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = index)
             }
@@ -597,7 +605,11 @@ actual fun PlatformPlayerSurface(
             }
 
             override fun clearExternalSubtitleAndSelect(trackIndex: Int) {
-                if (cast?.selectSubtitle(trackIndex) == true) return
+                if (cast?.selectSubtitle(trackIndex) == true) {
+                    autoSyncCoordinator.cancel()
+                    AutoSyncSyncedSubtitle.clear()
+                    return
+                }
                 super.clearExternalSubtitleAndSelect(trackIndex)
                 cast?.onTracksChosen(newSubtitleUrl = null, subtitleIndex = trackIndex)
             }
@@ -613,6 +625,15 @@ actual fun PlatformPlayerSurface(
                         item.copy(url = source.url, headers = source.headers)
                     },
                 )
+            }
+
+            override fun setTvSkips(skips: List<TvSkip>) {
+                cast?.setSkips(skips)
+            }
+
+            override fun setSubtitleDelayMs(delayMs: Int) {
+                super.setSubtitleDelayMs(delayMs)
+                cast?.setSubtitleDelay(delayMs.coerceIn(SUBTITLE_DELAY_MIN_MS, SUBTITLE_DELAY_MAX_MS))
             }
 
             override fun playNextOnTv() {
@@ -638,6 +659,11 @@ actual fun PlatformPlayerSurface(
                     initialPositionMs = initialPositionMs,
                 ),
             )
+        }
+        LaunchedEffect(cast) {
+            AutoSyncSyncedSubtitle.details.collect { details ->
+                cast.onSubtitleSynced(details?.url, details?.toTvTiming().orEmpty())
+            }
         }
         DisposableEffect(cast) {
             cast.start()

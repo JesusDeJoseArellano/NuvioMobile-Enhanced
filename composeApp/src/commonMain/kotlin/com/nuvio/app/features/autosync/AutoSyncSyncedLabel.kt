@@ -67,6 +67,8 @@ internal data class AutoSyncDetails(
     val segments: List<AutoSyncSegment>,
     val applied: Boolean = true,
     val coveragePercent: Int? = null,
+    /** Where single lines were moved to, when that is known more exactly than [segments] tell. */
+    val cues: List<AutoSyncRetimedCue> = emptyList(),
 ) {
     fun offsetMsAt(positionMs: Long): Long {
         val segment = segments.lastOrNull { it.fromMediaMs <= positionMs } ?: segments.first()
@@ -84,6 +86,7 @@ internal fun AutoSyncTimelineRetimeResult.toAutoSyncDetails(url: String, applied
     segments = listOf(AutoSyncSegment(fromMediaMs = 0L, scale = alignmentScale, shiftMs = alignmentInterceptMs)),
     applied = applied,
     coveragePercent = (targetCoverage * 100).roundToInt().coerceIn(0, 100),
+    cues = cues,
 )
 
 internal fun AutoSyncAnalysisOutcome?.toFailureState(): AutoSyncState =

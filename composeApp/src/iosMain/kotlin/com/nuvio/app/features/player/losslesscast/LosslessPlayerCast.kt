@@ -33,6 +33,7 @@ import com.nuvio.app.features.player.SubtitleTrack
 import com.nuvio.app.features.player.TvMovedOn
 import com.nuvio.app.features.player.TvRemotePlayback
 import com.nuvio.app.features.player.TvQueueItem
+import com.nuvio.app.features.player.skip.TvSkip
 import com.nuvio.app.features.streams.StreamSubtitle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -71,6 +72,9 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     private var speed = 1f
     private var positionMs = 0L
     private var subtitleUrl: String? = null
+    private var subtitleTiming = ""
+    private var subtitleDelayMs = 0
+    private var skips = ""
     private var movedOn: TvMovedOn? = null
     private var localTurn: Any? = null
     private val localWaits: Boolean get() = localTurn != null
@@ -113,6 +117,8 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         source = newSource
         if (!changed) return
         subtitleUrl = null
+        subtitleTiming = ""
+        skips = ""
         latest = PlayerPlaybackSnapshot()
         if (LosslessCastHub.connectedName != null) begin()
     }
@@ -188,6 +194,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
                 subtitleUrl = subtitle,
                 subtitleHeaders = current.subtitles.firstOrNull { it.url == subtitle }?.headers.orEmpty(),
                 subtitleMimeType = subtitle?.let(::subtitleMimeType),
+                extras = { listOf("skips" to skips) + timingFields() },
             ),
             keepQueue,
         )
@@ -243,6 +250,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
             castAvailable = true,
             castDeviceName = deviceName,
             tvCanQueue = key != null && LosslessCastHub.canQueue,
+            tvSkipsParts = key != null && LosslessCastHub.tvSkipsParts,
         )
     }
 
@@ -364,10 +372,55 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
                     subtitleUrl = null,
                     subtitleHeaders = emptyMap(),
                     subtitleMimeType = null,
+                    extras = { listOf("skips" to skipsText(item.skips)) },
                 )
             },
         )
     }
+
+    fun setSkips(parts: List<TvSkip>) {
+        val text = skipsText(parts)
+        if (text == skips) return
+        skips = text
+        val current = key ?: return
+        if (isCasting) LosslessCastHub.command("cmd" to "skips", "key" to current, "skips" to text)
+    }
+
+    /**
+     * Automatic sync found out how [url] fits this video. It may also have picked another file than
+     * the one on the TV. A null [url] takes the correction back.
+     */
+    fun onSubtitleSynced(url: String?, timing: String) {
+        if (url != null && subtitleUrl == null) return
+        val other = url != null && url != subtitleUrl
+        if (!other && timing == subtitleTiming) return
+        subtitleTiming = timing
+        if (other) {
+            subtitleUrl = url
+            if (isCasting && key != null) load(positionMs)
+        } else {
+            sendTiming()
+        }
+    }
+
+    fun setSubtitleDelay(delayMs: Int) {
+        if (delayMs == subtitleDelayMs) return
+        subtitleDelayMs = delayMs
+        sendTiming()
+    }
+
+    private fun timingFields(): List<Pair<String, Any>> =
+        listOf("submap" to subtitleTiming, "subdelay" to subtitleDelayMs)
+
+    private fun sendTiming() {
+        val current = key ?: return
+        if (isCasting) LosslessCastHub.command("cmd" to "subtiming", "key" to current, *timingFields().toTypedArray())
+    }
+
+    /** Where the TV is, or null while this phone plays. */
+    val tvPositionMs: Long? get() = positionMs.takeIf { isCasting }
+    val tvDurationMs: Long? get() = status.durationMs.takeIf { isCasting }
+    val tvIsPlaying: Boolean? get() = (status.state == "playing").takeIf { isCasting }
 
     /** Names the current video, so that a TV that has just gone on by itself doesn't skip another. */
     fun playNext() {
@@ -437,6 +490,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         )
         if (subtitleUrl != null) {
             subtitleUrl = null
+            subtitleTiming = ""
             load(positionMs, chosen = index)
         } else {
             LosslessCastHub.command("cmd" to "tracks", "audio" to selectedAudio(), "text" to index)
@@ -448,6 +502,7 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
     fun onTracksChosen(newSubtitleUrl: String? = subtitleUrl, audioIndex: Int? = null, subtitleIndex: Int? = null) {
         val before = subtitleUrl
         subtitleUrl = newSubtitleUrl
+        if (newSubtitleUrl != before) subtitleTiming = "" // it was for the other file
         if (!isCasting || key == null) return
         if (newSubtitleUrl != null && newSubtitleUrl == before && audioIndex == null) return
         if (newSubtitleUrl != null || before != null) {
@@ -467,6 +522,9 @@ internal class LosslessPlayerCast(private val scope: CoroutineScope) : LosslessC
         return true
     }
 }
+
+private fun skipsText(parts: List<TvSkip>): String =
+    parts.joinToString("*") { "${it.startMs}_${it.endMs}_${it.targetMs}_${it.kind}" }
 
 /** Only for HLS and DASH: the TV recognises ordinary files by their contents. */
 private fun LosslessPlayerCastSource.mimeType(): String? = streamingMimeType(url, responseHeaders, streamType)

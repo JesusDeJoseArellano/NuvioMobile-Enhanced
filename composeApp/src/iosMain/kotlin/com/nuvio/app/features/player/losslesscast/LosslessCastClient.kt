@@ -408,6 +408,8 @@ internal class LosslessCastClient(
 
         /** Since this version the TV turns away an automatic connection while another device has it. */
         const val AUTO_VERSION = 6
+        /** Since this version the TV skips parts and moves subtitles by itself. */
+        const val SKIPS_VERSION = 7
         private const val MIN_VERSION = 3
         private const val SPARE_CONNECTIONS = 3
         private const val SILENCE_SECONDS = 10

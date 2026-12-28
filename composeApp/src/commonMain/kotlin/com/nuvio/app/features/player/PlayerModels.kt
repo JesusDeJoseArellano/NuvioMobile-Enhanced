@@ -329,6 +329,8 @@ data class PlayerPlaybackSnapshot(
     val castDeviceName: String? = null,
     /** The TV can be told which episodes come next, and goes on to them without this phone. */
     val tvCanQueue: Boolean = false,
+    /** The TV passes over intros and the like by itself. */
+    val tvSkipsParts: Boolean = false,
     /** Set when the TV has left this video by itself. */
     val tvMovedOn: TvMovedOn? = null,
     val animeEnhancement: AnimeEnhancementStatus? = null,

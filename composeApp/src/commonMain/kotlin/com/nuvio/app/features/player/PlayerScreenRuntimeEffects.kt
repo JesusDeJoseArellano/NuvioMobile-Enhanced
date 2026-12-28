@@ -35,6 +35,8 @@ import com.nuvio.app.features.player.skip.SkipInterval
 import com.nuvio.app.features.player.skip.SkipIntroRepository
 import com.nuvio.app.features.player.skip.segmentCategory
 import com.nuvio.app.features.player.skip.shouldAutoSkip
+import com.nuvio.app.features.player.skip.skipButtonStartTime
+import com.nuvio.app.features.player.skip.toTvSkips
 import com.nuvio.app.features.player.skip.internalSkipAction
 import com.nuvio.app.features.player.skip.intervalsAtSeekPositions
 import com.nuvio.app.features.servers.ServerPlayback
@@ -781,7 +783,8 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
                         SkipIntroRepository.getSkipIntervalsForKitsu(kitsuId = kitsuId, episode = episode, imdbId = imdbFromContent, imdbSeason = season, imdbEpisode = episode)
                     }
                     else -> SkipIntroRepository.getSkipIntervals(
-                        imdbId = vid.substringBefore(':').takeIf { it.startsWith("tt") },
+                        imdbId = vid.substringBefore(':').takeIf { it.startsWith("tt") }
+                        ?: imdbFromContent.takeIf { vid.startsWith("tmdb:") },
                         season = season,
                         episode = episode,
                     )
@@ -845,7 +848,8 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
         val autoSkip = if (controller != null &&
             isControllerOnActivePlayback() &&
             playerSettingsUiState.skipIntroEnabled && playbackSnapshot.isPlaying &&
-            !isScrubbingTimeline && initialSeekApplied && !isPartyControlLocked
+            !isScrubbingTimeline && initialSeekApplied && !isPartyControlLocked &&
+            !(playbackSnapshot.tvSkipsParts && !isPartySynced)
         ) {
             eligible.filter { (interval, _) ->
                 positionSec >= maxOf(interval.startTime, interval.skipButtonStartTime(offsetSeconds)) &&
@@ -867,6 +871,25 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
             skipIntervalDismissed = true
             notification?.let { NuvioToastController.show(it, AUTO_SKIP_NOTIFICATION_DURATION_MS) }
         }
+    }
+
+    // The TV skips by itself, so that it works while this phone sleeps. Not in a party, where all skip together.
+    val tvSkips = remember(
+        skipIntervals, playerSettingsUiState.autoSkipSegmentTypes, playerSettingsUiState.skipIntroEnabled,
+        playerSettingsUiState.skipIntroOffsetSeconds, playbackSnapshot.durationMs, isPartySynced,
+    ) {
+        if (!playerSettingsUiState.skipIntroEnabled || isPartySynced) {
+            emptyList()
+        } else {
+            skipIntervals.toTvSkips(
+                playerSettingsUiState.autoSkipSegmentTypes,
+                playerSettingsUiState.skipIntroOffsetSeconds,
+                playbackSnapshot.durationMs,
+            )
+        }
+    }
+    LaunchedEffect(playerController, playbackSnapshot.tvSkipsParts, tvSkips) {
+        playerController?.setTvSkips(tvSkips)
     }
 
     LaunchedEffect(
@@ -1046,9 +1069,11 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
  * caches the answer, so with skipping on this is the same request the skip button makes, not a second
  * one.
  */
-private suspend fun PlayerScreenRuntime.resolveCreditsMarkerIntervals(
+internal suspend fun PlayerScreenRuntime.resolveCreditsMarkerIntervals(
     isMovie: Boolean,
     vid: String?,
+    season: Int? = activeSeasonNumber,
+    episode: Int? = activeEpisodeNumber,
 ): List<SkipInterval> {
     if (isMovie) {
         return SkipIntroRepository.getMovieSkipIntervals(
@@ -1057,8 +1082,6 @@ private suspend fun PlayerScreenRuntime.resolveCreditsMarkerIntervals(
             requireSkipIntroEnabled = false,
         )
     }
-    val season = activeSeasonNumber
-    val episode = activeEpisodeNumber
     if (season == null || episode == null || vid == null) return emptyList()
     val imdbFromContent = parentMetaId.takeIf { it.startsWith("tt") }
         ?: (metaUiState.meta ?: playerMeta)
@@ -1083,7 +1106,8 @@ private suspend fun PlayerScreenRuntime.resolveCreditsMarkerIntervals(
             imdbEpisode = episode,
         )
         else -> SkipIntroRepository.getSkipIntervals(
-            imdbId = vid.substringBefore(':').takeIf { it.startsWith("tt") },
+            imdbId = vid.substringBefore(':').takeIf { it.startsWith("tt") }
+                        ?: imdbFromContent.takeIf { vid.startsWith("tmdb:") },
             season = season,
             episode = episode,
             requireSkipIntroEnabled = false,
@@ -1323,19 +1347,6 @@ internal fun PlayerScreenRuntime.isControllerOnActivePlayback(
 
 private fun SkipInterval.isEligibleForSkipButton(positionSec: Double, offsetSeconds: Int): Boolean =
     positionSec >= skipButtonStartTime(offsetSeconds) && positionSec < endTime
-
-private fun SkipInterval.skipButtonStartTime(offsetSeconds: Int): Double =
-    if (isIntroLikeSkipInterval() && offsetSeconds != 0) {
-        (startTime + offsetSeconds).coerceIn(0.0, maxOf(startTime, endTime - 1.0))
-    } else {
-        startTime
-    }
-
-private fun SkipInterval.isIntroLikeSkipInterval(): Boolean =
-    when (type.lowercase()) {
-        "intro", "op", "mixed-op" -> true
-        else -> false
-    }
 
 private const val CREDENTIAL_REFRESH_POLL_COUNT = 30
 private const val CREDENTIAL_REFRESH_POLL_INTERVAL_MS = 500L

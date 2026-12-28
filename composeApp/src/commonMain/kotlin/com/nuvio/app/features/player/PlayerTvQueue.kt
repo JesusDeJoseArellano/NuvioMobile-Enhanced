@@ -10,8 +10,11 @@ import androidx.compose.runtime.remember
 import com.nuvio.app.features.details.MetaVideo
 import com.nuvio.app.features.player.skip.NextEpisodeInfo
 import com.nuvio.app.features.player.skip.PlayerNextEpisodeRules
+import com.nuvio.app.features.player.skip.TvSkip
+import com.nuvio.app.features.player.skip.toTvSkips
 import com.nuvio.app.features.streams.StreamItem
 import com.nuvio.app.features.watching.application.WatchingActions
+import com.nuvio.app.features.watchprogress.buildPlaybackVideoId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -22,6 +25,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val TV_QUEUE_SIZE = 3
 private const val TV_QUEUE_START_DELAY_MS = 8_000L
 private const val TV_QUEUE_SEARCH_LIMIT_MS = 150_000L
+private const val TV_SKIPS_LIMIT_MS = 12_000L
 private const val TV_NEXT_ANSWER_LIMIT_MS = 10_000L
 private const val TV_GONE_DELAY_MS = 1_500L
 private const val TV_FINISHED_DELAY_MS = 20_000L
@@ -34,6 +38,7 @@ data class TvQueueItem(
     val responseHeaders: Map<String, String>,
     val streamType: String?,
     val title: String,
+    val skips: List<TvSkip> = emptyList(),
 )
 
 /**
@@ -126,7 +131,7 @@ internal fun PlayerScreenRuntime.BindTvQueueEffects(shuffled: Boolean) {
         while (tvQueue.size < size) {
             val episode = episodeAfterTvQueue(shuffled) ?: break
             val stream = findStreamForTvQueue(episode) ?: break
-            val item = tvQueueItem(stream, episode) ?: break
+            val item = tvQueueItem(stream, episode)?.copy(skips = tvSkipsOf(episode)) ?: break
             tvQueue = tvQueue + TvQueuedEpisode(item, stream, episode)
             playerController?.setTvQueue(tvQueue.map { it.item })
         }
@@ -187,6 +192,19 @@ private suspend fun PlayerScreenRuntime.findStreamForTvQueue(episode: MetaVideo)
     } finally {
         search.cancel()
     }
+}
+
+private suspend fun PlayerScreenRuntime.tvSkipsOf(episode: MetaVideo): List<TvSkip> {
+    if (!playerSettingsUiState.skipIntroEnabled) return emptyList()
+    val videoId = buildPlaybackVideoId(
+        parentMetaId = parentMetaId,
+        seasonNumber = episode.season,
+        episodeNumber = episode.episode,
+        fallbackVideoId = episode.id,
+    )
+    return withTimeoutOrNull(TV_SKIPS_LIMIT_MS) {
+        resolveCreditsMarkerIntervals(isMovie = false, vid = videoId, season = episode.season, episode = episode.episode)
+    }.orEmpty().toTvSkips(playerSettingsUiState.autoSkipSegmentTypes, playerSettingsUiState.skipIntroOffsetSeconds)
 }
 
 private fun PlayerScreenRuntime.tvQueueItem(stream: StreamItem, episode: MetaVideo): TvQueueItem? {

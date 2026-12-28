@@ -66,6 +66,8 @@ internal data class LosslessCastRequest(
     val subtitleUrl: String?,
     val subtitleHeaders: Map<String, String>,
     val subtitleMimeType: String?,
+    /** Asked for when the video is sent, because it can change until then. */
+    val extras: () -> List<Pair<String, Any>> = { emptyList() },
 )
 
 /** A video waiting on the TV. [id] is the episode, [key] the name the TV reports it by. */
@@ -91,7 +93,7 @@ internal object LosslessCastHub {
     private const val STOP_DELAY_MS = 1_200L
 
     /** The version of the TV app that comes with this app. */
-    private const val APP_VERSION = 6
+    private const val APP_VERSION = 7
     private const val APP_FILE = "files/LosslessCasterTV.apk"
     private val REST_AFTER_DISCONNECT = 15.minutes
     private const val MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
@@ -131,6 +133,8 @@ internal object LosslessCastHub {
     var movedTo: Pair<LosslessCastQueued, LosslessCastStatus>? = null
 
     val canQueue: Boolean get() = playsWithoutPhone && (client?.version ?: 0) >= LosslessCastClient.QUEUE_VERSION
+
+    val tvSkipsParts: Boolean get() = (client?.version ?: 0) >= LosslessCastClient.SKIPS_VERSION
 
     fun attach(newObserver: Observer) {
         observer = newObserver
@@ -445,6 +449,7 @@ internal object LosslessCastHub {
             fields += "url" to request.url
             fields += "headers" to LosslessCastWire.text(request.headers.toList())
         }
+        fields += request.extras()
         command(*fields.toTypedArray())
     }
 

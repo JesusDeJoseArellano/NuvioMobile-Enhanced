@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.features.autosync.AutoSyncMpvAudioFallback
 import com.nuvio.app.features.autosync.IosAutoSyncMpvPlatform
 import com.nuvio.app.features.player.NuvioPlayerBridge
+import com.nuvio.app.features.player.losslesscast.LosslessPlayerCast
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.Platform
 import kotlinx.coroutines.CoroutineScope
@@ -22,19 +23,20 @@ internal fun createIosAudioSyncFallback(
     sourceUrl: String,
     sourceHeaders: Map<String, String>,
     getSubtitleHeaders: (String) -> Map<String, String>,
+    cast: LosslessPlayerCast? = null,
 ): AutoSyncMpvAudioFallback? {
     ensureAudioSyncInitialized()
     if (!AudioSyncSettings.fallbackEnabled.value) return null
     val native = AudioSyncNativeRegistry.bridge ?: return null
     val host = object : MpvSpotAudioSyncHost {
-        override fun positionMs(): Long = bridge.getPositionMs()
+        override fun positionMs(): Long = cast?.tvPositionMs ?: bridge.getPositionMs()
 
-        override fun durationMs(): Long = bridge.getDurationMs()
+        override fun durationMs(): Long = cast?.tvDurationMs ?: bridge.getDurationMs()
 
-        override fun isPlaying(): Boolean = bridge.getIsPlaying()
+        override fun isPlaying(): Boolean = cast?.tvIsPlaying ?: bridge.getIsPlaying()
 
         override fun selectedAudioLanguage(): String? =
-            (0 until bridge.getAudioTrackCount())
+            cast?.audioTracks()?.firstOrNull { it.isSelected }?.language ?: (0 until bridge.getAudioTrackCount())
                 .firstOrNull { bridge.isAudioTrackSelected(it) }
                 ?.let { bridge.getAudioTrackLang(it) }
                 ?.takeIf { it.isNotBlank() }

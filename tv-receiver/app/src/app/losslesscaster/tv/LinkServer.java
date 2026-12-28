@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit;
  * uses to ask for file data.
  */
 final class LinkServer implements Closeable {
-    static final int VERSION = 6;
+    static final int VERSION = 7;
     static final int PORT = 8766;
     static final int DISCOVERY_PORT = 8767;
     static final String DISCOVERY = "LOSSLESS-CASTER?";

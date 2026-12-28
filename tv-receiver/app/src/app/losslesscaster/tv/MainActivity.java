@@ -96,6 +96,8 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     private boolean tracksChecked;
     private final ArrayDeque<Map<String, String>> queue = new ArrayDeque<>();
     private String finished = "";
+    private final Skips skips = new Skips();
+    private long skipTarget = -1;
     private volatile boolean live;
     private boolean online;      // streaming from the internet, so the paired device may leave
     private String partner = "pc";
@@ -111,6 +113,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     private int subSize;      // percent
     private int subHeight;    // percent of the screen
     private int subDelay;     // milliseconds, positive is later
+    private int sentDelay;    // the same, as chosen on the phone for this video
     private boolean matchRate;
     private boolean showInfo;
     private int panelRow;
@@ -468,6 +471,12 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 queue.clear();
                 controls.setNext(false);
                 break;
+            case "skips":
+                if (key.equals(m.get("key"))) skips.update(m.get("skips"));
+                break;
+            case "subtiming":
+                if (key.equals(m.get("key"))) timeSubtitles(m);
+                break;
             case "next":
                 if (key.equals(m.get("after"))) advance();
                 break;
@@ -529,6 +538,36 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         return true;
     }
 
+    /** How the phone wants the subtitles of this video moved. */
+    private void timeSubtitles(Map<String, String> m) {
+        subtitleClock.timing = Timing.parse(m.get("submap"));
+        String delay = m.get("subdelay");
+        sentDelay = delay == null || delay.isEmpty() ? 0 : Integer.parseInt(delay);
+        subtitleClock.delayUs = (subDelay + sentDelay) * 1000L;
+    }
+
+    /** Passes over an intro and the like. Works without the phone. */
+    private void skipParts() {
+        if (key.isEmpty() || !player.isPlaying()) return;
+        Skips.Part part = skips.at(player.getCurrentPosition());
+        if (part == null) return;
+        long end = player.getDuration();
+        skipTarget = end > 0 ? Math.min(part.target, end) : part.target;
+        player.seekTo(skipTarget);
+        switch (part.kind) {
+            case "intro": say("Intro skipped", 2500); break;
+            case "recap": say("Recap skipped", 2500); break;
+            default: say("Credits skipped", 2500); break;
+        }
+    }
+
+    @Override public void onPositionDiscontinuity(Player.PositionInfo from, Player.PositionInfo to, int reason) {
+        if (reason != Player.DISCONTINUITY_REASON_SEEK || player == null
+                || player.getPlaybackState() == Player.STATE_IDLE) return;
+        if (to.positionMs == skipTarget) skipTarget = -1;
+        else skips.visited(to.positionMs);
+    }
+
     private void load(Map<String, String> m, boolean keepText) {
         int turn = ++loads;
         main.removeCallbacks(giveUp);
@@ -544,6 +583,9 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 "1".equals(m.get("previous")), "1".equals(m.get("next")));
         key = m.get("key");
         failure = "";
+        skips.reset(m.get("skips"));
+        skipTarget = -1;
+        timeSubtitles(m);
         tracksChecked = false;
         wantAudio = Integer.parseInt(m.get("audio"));
         wantText = Integer.parseInt(m.get("text"));
@@ -796,6 +838,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
 
     // ---- status to the PC
     private void tick() {
+        skipParts();
         report();
         showInfo();
         if (key.isEmpty()) address.setText(localAddresses());
@@ -950,7 +993,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 case 1: subHeight = Math.max(0, Math.min(60, subHeight + 2 * step)); break;
                 case 2:
                     subDelay = pressed ? 0 : Math.max(-60_000, Math.min(60_000, subDelay + 250 * step));
-                    subtitleClock.delayUs = subDelay * 1000L;
+                    subtitleClock.delayUs = (subDelay + sentDelay) * 1000L;
                     break;
                 case 3: matchRate = !matchRate; break;
                 case 4: showInfo = !showInfo; showInfo(); break;
