@@ -19,10 +19,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
@@ -90,6 +92,8 @@ internal object LosslessCastHub {
     private const val TAG = "LosslessCast"
     private const val CODES = "lossless_caster_codes"
     private const val LAST_TV = "lossless_caster_last_tv"
+    private const val LAST_ADDRESS = "lossless_caster_last_address"
+    private const val SAVED_TV_LIMIT_MS = 3_000L
     private const val STOP_DELAY_MS = 1_200L
 
     /** The version of the TV app that comes with this app. */
@@ -214,7 +218,8 @@ internal object LosslessCastHub {
         looking?.join()
         if (known.isEmpty()) findKnown()
         if (client != null) return // the TV from last time was there, which counts as the choice
-        val tvs = known
+        // Some networks keep TVs from being found. The one from last time stays in the list anyway.
+        val tvs = known + listOfNotNull(savedTv()?.takeIf { saved -> known.none { it.name == saved.name || it.host == saved.host } })
         val current = choice
         val message = problem ?: Res.string.player_cast_tv_none.takeIf { tvs.isEmpty() }
         present(
@@ -257,8 +262,11 @@ internal object LosslessCastHub {
 
     private fun askForAddress() {
         scope.launch {
-            ask(getString(Res.string.player_cast_tv_address_hint), UIKeyboardTypeDecimalPad) {
-                connect(it.replace(',', '.')) // the number pad types a comma in many languages
+            val before = NSUserDefaults.standardUserDefaults.stringForKey(LAST_ADDRESS).orEmpty()
+            ask(getString(Res.string.player_cast_tv_address_hint), UIKeyboardTypeDecimalPad, before) {
+                val address = it.replace(',', '.') // the number pad types a comma in many languages
+                NSUserDefaults.standardUserDefaults.setObject(address, forKey = LAST_ADDRESS)
+                connect(address)
             }
         }
     }
@@ -341,9 +349,15 @@ internal object LosslessCastHub {
     // ---- the TV used last time
     private fun rememberTv(made: LosslessCastClient) {
         NSUserDefaults.standardUserDefaults.setObject(
-            mapOf("id" to made.device.id, "name" to made.device.name, "version" to made.version.toString()),
+            mapOf("id" to made.device.id, "name" to made.device.name, "version" to made.version.toString(), "host" to made.device.host),
             forKey = LAST_TV,
         )
+    }
+
+    private fun savedTv(): LosslessCastDevice? {
+        val last = NSUserDefaults.standardUserDefaults.dictionaryForKey(LAST_TV) ?: return null
+        val host = (last["host"] as? String)?.takeIf { it.isNotEmpty() } ?: return null
+        return LosslessCastDevice(last["id"] as? String ?: "", last["name"] as? String ?: host, host)
     }
 
     /** Connects without a question when the TV from last time is there and no other device uses it. */
@@ -353,10 +367,10 @@ internal object LosslessCastHub {
         val code = savedCode(id) ?: return
         val version = (last["version"] as? String)?.toIntOrNull() ?: 0
         if (version < LosslessCastClient.AUTO_VERSION || restUntil?.hasPassedNow() == false) return
-        val tv = known.firstOrNull { it.name == last["name"] } ?: return
+        val tv = known.firstOrNull { it.name == last["name"] } ?: savedTv() ?: return
         val mine = ++turn
         val made = makeClient()
-        val connected = withContext(Dispatchers.IO) {
+        val attempt = scope.async(Dispatchers.IO) {
             try {
                 made.connect(tv.host, code, auto = true)
                 true
@@ -366,7 +380,10 @@ internal object LosslessCastHub {
                 false
             }
         }
-        if (!connected) return
+        // A TV that is off doesn't answer at all, and the list shouldn't wait for that.
+        val connected = withTimeoutOrNull(SAVED_TV_LIMIT_MS) { attempt.await() }
+        if (connected == null) scope.launch { if (attempt.await()) made.close() }
+        if (connected != true) return
         if (mine == turn && client == null && made.device.id == id) accept(made) else made.close()
     }
 
@@ -610,14 +627,17 @@ internal object LosslessCastHub {
         }
     }
 
-    private suspend fun ask(title: String, keyboard: Long, onAnswer: (String) -> Unit) {
+    private suspend fun ask(title: String, keyboard: Long, text: String = "", onAnswer: (String) -> Unit) {
         val alert = UIAlertController.alertControllerWithTitle(title, null, UIAlertControllerStyleAlert)
-        alert.addTextFieldWithConfigurationHandler { field -> field?.keyboardType = keyboard }
+        alert.addTextFieldWithConfigurationHandler { field ->
+            field?.keyboardType = keyboard
+            field?.text = text
+        }
         alert.addAction(UIAlertAction.actionWithTitle(getString(Res.string.action_cancel), UIAlertActionStyleCancel) { giveUp() })
         alert.addAction(
             UIAlertAction.actionWithTitle(getString(Res.string.action_ok), UIAlertActionStyleDefault) {
-                val text = (alert.textFields?.firstOrNull() as? UITextField)?.text?.trim().orEmpty()
-                if (text.isNotEmpty()) onAnswer(text) else giveUp()
+                val answer = (alert.textFields?.firstOrNull() as? UITextField)?.text?.trim().orEmpty()
+                if (answer.isNotEmpty()) onAnswer(answer) else giveUp()
             },
         )
         topViewController()?.presentViewController(alert, animated = true, completion = null)
