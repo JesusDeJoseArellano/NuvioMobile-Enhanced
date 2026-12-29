@@ -95,7 +95,7 @@ object SkipIntroRepository {
         val simklIds = simklIdsDeferred.await()
         // Without a Simkl key ARM still knows the anime, but not which entry belongs to a later season.
         val malId = simklIds?.mal
-            ?: resolveImdbEntries(imdbId).firstOrNull()?.myanimelist?.toString().takeIf { simklIds == null && season == 1 }
+            ?: resolveImdbEntries(imdbId, onFailure).firstOrNull()?.myanimelist?.toString().takeIf { simklIds == null && season == 1 }
         val anilistId = simklIds?.anilist
 
         // Remap the TVDB episode number to the anime-entry-local episode number.

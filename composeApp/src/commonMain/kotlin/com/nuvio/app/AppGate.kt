@@ -613,11 +613,7 @@ internal fun AppGate(
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedContent(
-            targetState = if (!introDismissed && gateScreen == AppGateScreen.Auth.name) {
-                AppGateScreen.Loading.name
-            } else {
-                gateScreen
-            },
+            targetState = gateScreen,
             label = "app_gate",
             transitionSpec = {
                 (fadeIn(tween(400)) + scaleIn(tween(400), initialScale = 0.94f))
