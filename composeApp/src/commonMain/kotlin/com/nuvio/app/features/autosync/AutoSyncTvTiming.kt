@@ -12,10 +12,11 @@ private const val TV_TIMING_TOLERANCE_MS = 20L
  */
 internal fun AutoSyncDetails.toTvTiming(): String {
     if (!applied || segments.isEmpty()) return ""
-    val rows = segments.mapTo(mutableListOf()) { segment ->
+    // Single lines already contain every later change of the offset.
+    val rows = (if (cues.isEmpty()) segments else segments.take(1)).mapTo(mutableListOf()) { segment ->
         Row(segment.fromMediaMs, ((segment.fromMediaMs - segment.shiftMs) / segment.scale).roundToLong(), 1.0 / segment.scale)
     }
-    if (segments.size == 1) {
+    if (cues.isNotEmpty()) {
         var last = rows.first()
         var lastVideoMs = last.videoMs
         var lastFileMs = Long.MIN_VALUE
