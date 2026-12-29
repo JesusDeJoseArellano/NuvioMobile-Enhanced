@@ -1383,6 +1383,7 @@ object WatchProgressRepository {
         contentEndPercent: Double? = null,
     ) {
         if (session.isLiveTvSession()) return
+        if (TvWatchJournal.knowsBetter(session.videoId, snapshot.positionMs, snapshot.isPlaying)) return
 
         val targetProfileId = session.profileId
         val positionMs = snapshot.positionMs.coerceAtLeast(0L)
@@ -1949,7 +1950,7 @@ internal fun projectWatchProgressUiState(
         providerSnapshot?.hasLoadedRemoteProgress ?: hasLoadedNuvioRemoteProgress,
 )
 
-private fun WatchProgressPlaybackSession.isLiveTvSession(): Boolean =
+internal fun WatchProgressPlaybackSession.isLiveTvSession(): Boolean =
     contentType.equals("live", ignoreCase = true) ||
         parentMetaType.equals("live", ignoreCase = true) ||
         providerName.equals("Live TV", ignoreCase = true) ||

@@ -3086,6 +3086,7 @@
     <string name="tv_remote_info">Info</string>
     <string name="tv_remote_party">Party</string>
     <string name="tv_remote_lock">Lock</string>
+    <string name="player_cast_tv_report">Report a problem</string>
     <string name="player_cast_where">Where do you want to watch?</string>
     <string name="player_cast_tv_update">Update the TV app</string>
     <string name="player_cast_tv_update_hint">This phone has a newer version of Lossless Caster for your TV. The TV will ask before it installs.</string>

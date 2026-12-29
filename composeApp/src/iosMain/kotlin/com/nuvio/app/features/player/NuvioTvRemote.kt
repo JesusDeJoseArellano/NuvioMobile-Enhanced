@@ -41,6 +41,7 @@ object NuvioTvRemote {
 
     fun register(newHost: NuvioTvRemoteHost) {
         host = newHost
+        LosslessCastHub.start()
     }
 
     fun parkedChanged(parked: Boolean) {

@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.RectangleShape
+import com.nuvio.app.core.auth.isAnonymous
+import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.ui.background.appGlassBackdrop
 import com.nuvio.app.features.whatsnew.WhatsNewSettingsScreen
 import com.nuvio.app.navigation.LocalUseNativeNavigation
@@ -120,7 +122,7 @@ private const val SettingsSearchRevealHapticDelayMillis = 90L
 @Composable
 private fun watchPartyRow(onClick: () -> Unit): (() -> Unit)? {
     val available by PartyRepository.available.collectAsStateWithLifecycle()
-    return onClick.takeIf { available }
+    return onClick.takeIf { available && !AuthRepository.state.value.isAnonymous } // a party needs an account
 }
 
 private fun SettingsPage.isEnabledByPolicy(): Boolean =

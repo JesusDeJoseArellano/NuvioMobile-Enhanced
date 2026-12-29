@@ -36,7 +36,7 @@ import com.nuvio.app.features.player.skip.SkipIntroRepository
 import com.nuvio.app.features.player.skip.segmentCategory
 import com.nuvio.app.features.player.skip.shouldAutoSkip
 import com.nuvio.app.features.player.skip.skipButtonStartTime
-import com.nuvio.app.features.player.skip.toTvSkips
+import com.nuvio.app.features.watchprogress.TvWatchJournal
 import com.nuvio.app.features.player.skip.internalSkipAction
 import com.nuvio.app.features.player.skip.intervalsAtSeekPositions
 import com.nuvio.app.features.servers.ServerPlayback
@@ -873,23 +873,18 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
         }
     }
 
-    // The TV skips by itself, so that it works while this phone sleeps. Not in a party, where all skip together.
-    val tvSkips = remember(
+    // The TV skips and keeps a watch log by itself, so that both work while this phone sleeps.
+    val tvInfo = remember(
         skipIntervals, playerSettingsUiState.autoSkipSegmentTypes, playerSettingsUiState.skipIntroEnabled,
         playerSettingsUiState.skipIntroOffsetSeconds, playbackSnapshot.durationMs, isPartySynced,
+        activeVideoId, shouldTrackWatchProgress,
     ) {
-        if (!playerSettingsUiState.skipIntroEnabled || isPartySynced) {
-            emptyList()
-        } else {
-            skipIntervals.toTvSkips(
-                playerSettingsUiState.autoSkipSegmentTypes,
-                playerSettingsUiState.skipIntroOffsetSeconds,
-                playbackSnapshot.durationMs,
-            )
-        }
+        tvVideoInfo(skipIntervals, playbackSnapshot.durationMs).copy(
+            track = if (shouldTrackWatchProgress) TvWatchJournal.describe(playbackSession) else "",
+        )
     }
-    LaunchedEffect(playerController, playbackSnapshot.tvSkipsParts, tvSkips) {
-        playerController?.setTvSkips(tvSkips)
+    LaunchedEffect(playerController, playbackSnapshot.tvSkipsParts, tvInfo) {
+        playerController?.setTvInfo(tvInfo)
     }
 
     LaunchedEffect(

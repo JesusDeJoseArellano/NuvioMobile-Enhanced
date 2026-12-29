@@ -244,6 +244,11 @@ internal fun PlayerScreenRuntime.resetIdentityStateIfNeeded() {
             trackPreferenceRestoreApplied = true
             isUserExplicitAudioSelection = true
             isUserExplicitSubtitleSelection = true
+            tvPickedSubtitle?.let { key ->
+                selectedAddonSubtitleId = key
+                selectedSubtitleIndex = -1
+                useCustomSubtitles = true
+            }
         }
     }
 

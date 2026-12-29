@@ -153,10 +153,15 @@ final class TvLockScreen {
     private var artwork: (url: String, image: UIImage)?
     private var artworkTask: URLSessionDataTask?
     private var pausedSince: Date?
+    private var isMixing = false
 
     init() {
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.start() }
+        }
+        // Once more, in case the player's own audio session was in the way a moment ago.
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.start() }
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -175,7 +180,8 @@ final class TvLockScreen {
             stop()
             return
         }
-        guard silence != nil else { return }
+        guard let silence else { return }
+        if !silence.isPlaying { resumeSilence() } // something stopped it, and iOS would stop the app next
         if newPlayback.isPlaying {
             pausedSince = nil
         } else {
@@ -192,18 +198,21 @@ final class TvLockScreen {
     private func start() {
         guard silence == nil, playback != nil else { return }
         let session = AVAudioSession.sharedInstance()
-        guard !session.isOtherAudioPlaying else { return }
+        // Next to someone's music it stays in the background: no lock screen buttons, but the TV stays connected.
+        let mixes = session.isOtherAudioPlaying
         do {
-            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setCategory(.playback, mode: .default, options: mixes ? [.mixWithOthers] : [])
             try session.setActive(true)
             let player = try AVAudioPlayer(data: Self.silentFile())
             player.numberOfLoops = -1
             guard player.play() else { return }
             silence = player
+            isMixing = mixes
         } catch {
             print("[TvLockScreen] Could not start: \(error)")
             return
         }
+        guard !mixes else { return }
         addTargets()
         publish()
     }
@@ -222,7 +231,8 @@ final class TvLockScreen {
         pausedSince = nil
         targets.forEach { command, token in command.removeTarget(token) }
         targets = []
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if !isMixing { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
+        isMixing = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -251,7 +261,7 @@ final class TvLockScreen {
     }
 
     private func publish() {
-        guard let playback else { return }
+        guard let playback, !isMixing else { return }
         loadArtwork(playback.artworkUrl)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: playback.title,

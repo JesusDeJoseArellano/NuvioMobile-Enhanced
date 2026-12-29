@@ -3,6 +3,8 @@
 The TV side of Lossless Caster. Licensed under the GNU GPL v3 because it includes
 [org.jellyfin.media3:media3-ffmpeg-decoder](https://github.com/jellyfin/jellyfin-androidx-media) 1.9.0+1.
 It also uses AndroidX Media3 1.9.0 (Apache 2.0).
+Styled subtitles are drawn by [ass-media and ass-kt](https://github.com/peerless2012/libass-android) 0.5.1, which contain libass (ISC).
+To build, `deps/tools/android-all.jar` is org.robolectric:android-all:15-robolectric-12650502.
 
 `app/` is a plain Android module: `src`, `res` and `AndroidManifest.xml`. `app/build.sh` shows how the
 released APK was built on Linux. It expects:

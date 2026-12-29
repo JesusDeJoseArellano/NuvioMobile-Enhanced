@@ -2,7 +2,7 @@ package com.nuvio.app.features.player
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import com.nuvio.app.features.player.skip.TvSkip
+import com.nuvio.app.features.player.skip.TvVideoInfo
 
 interface PlayerEngineController {
     val playbackEngine: AndroidPlaybackEngine? get() = null
@@ -21,8 +21,8 @@ interface PlayerEngineController {
     /** The episodes the TV plays after this one, all of them every time. */
     fun setTvQueue(items: List<TvQueueItem>) {}
 
-    /** What the TV passes over by itself in this video. */
-    fun setTvSkips(skips: List<TvSkip>) {}
+    /** What the TV has to know about this video. */
+    fun setTvInfo(info: TvVideoInfo) {}
 
     /** Starts the first episode of the TV's queue now. */
     fun playNextOnTv() {}

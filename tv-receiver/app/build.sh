@@ -4,7 +4,8 @@ set -e
 cd "$(dirname "$0")"; D=../deps; B=../build; rm -rf $B; mkdir -p $B/{aar,flat,gen,cls,dex}
 export JAVA_TOOL_OPTIONS=
 unzip -qo $D/aapt/*.jar -d $B/aapt2 && chmod +x $B/aapt2/aapt2; A=$B/aapt2/aapt2
-FW=/usr/share/android-framework-res/framework-res.apk; AJ=/usr/lib/android-sdk/platforms/android-23/android.jar
+# Android 15 from Maven Central: org.robolectric:android-all:15-robolectric-12650502
+FW=$D/tools/android-all.jar; AJ=$FW
 CP=$AJ; JARS=""; PK=""; OV=""
 for a in $D/app/*.aar; do n=$(basename $a .aar); unzip -qo $a -d $B/aar/$n
   J=$B/aar/$n/classes.jar; [ -f $J ] && JARS="$JARS $J"; for l in $B/aar/$n/libs/*.jar; do [ -f $l ] && JARS="$JARS $l"; done
@@ -12,7 +13,7 @@ for a in $D/app/*.aar; do n=$(basename $a .aar); unzip -qo $a -d $B/aar/$n
   [ -s $B/aar/$n/R.txt ] && PK="$PK:$(grep -o 'package="[^"]*"' $B/aar/$n/AndroidManifest.xml | cut -d'"' -f2)"; done
 for j in $D/app/*.jar; do JARS="$JARS $j"; done
 $A compile --dir res -o $B/flat/zz_app.zip
-$A link -I $FW --manifest AndroidManifest.xml --java $B/gen --auto-add-overlay --extra-packages ${PK#:} --min-sdk-version 26 --target-sdk-version 34 --version-code 7 --version-name 3.4 -o $B/base.apk $OV -R $B/flat/zz_app.zip
+$A link -I $FW --manifest AndroidManifest.xml --java $B/gen --auto-add-overlay --extra-packages ${PK#:} --min-sdk-version 26 --target-sdk-version 34 --version-code 8 --version-name 3.5 -o $B/base.apk $OV -R $B/flat/zz_app.zip
 javac -nowarn -Xlint:none --release 8 -cp "$(echo $AJ $JARS | tr ' ' ':')" -d $B/cls $(find src $B/gen -name '*.java')
 (cd $B/cls && jar cf ../app.jar .)
 java -cp $D/tools/r8-*.jar com.android.tools.r8.D8 --release --min-api 26 --lib $AJ --output $B/dex $B/app.jar $JARS 2>$B/d8.log || { tail -30 $B/d8.log; exit 1; }

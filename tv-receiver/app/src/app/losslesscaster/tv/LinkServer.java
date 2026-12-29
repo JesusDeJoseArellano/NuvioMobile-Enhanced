@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit;
  * uses to ask for file data.
  */
 final class LinkServer implements Closeable {
-    static final int VERSION = 7;
+    static final int VERSION = 8;
     static final int PORT = 8766;
     static final int DISCOVERY_PORT = 8767;
     static final String DISCOVERY = "LOSSLESS-CASTER?";
@@ -68,6 +68,8 @@ final class LinkServer implements Closeable {
     private String session = "";
     private int badCodes;
     private long lockedUntil;
+    private volatile Runnable door;
+    private volatile java.util.function.Supplier<Map<String, String>> journal;
 
     LinkServer(String id, String name, String code, Listener listener) throws IOException {
         this.id = id;
@@ -85,6 +87,30 @@ final class LinkServer implements Closeable {
             start("discovery", this::discoveryLoop);
         } catch (IOException e) {
             udp = null; // the PC can still connect by address
+        }
+    }
+
+    /** From now on nobody gets in: whoever knocks on purpose makes this run instead. */
+    void answerDoor(Runnable knock) {
+        door = knock;
+    }
+
+    /** What to tell a phone that only asks what was watched. */
+    void setJournal(java.util.function.Supplier<Map<String, String>> source) {
+        journal = source;
+    }
+
+    /** Why this code isn't accepted, or null. */
+    private String refuse(String given) {
+        synchronized (lock) {
+            long now = System.nanoTime() / 1_000_000;
+            if (badCodes >= MAX_BAD_CODES && now < lockedUntil) return "locked";
+            if (code.equals(given)) {
+                badCodes = 0;
+                return null;
+            }
+            if (given != null && !given.isEmpty() && ++badCodes >= MAX_BAD_CODES) lockedUntil = now + LOCK_MS;
+            return "code";
         }
     }
 
@@ -135,6 +161,10 @@ final class LinkServer implements Closeable {
                         keep = true;
                     }
                 }
+            } else if ("journal".equals(hello.get("type"))) {
+                // Disturbs nobody: whoever plays here keeps the TV.
+                String error = journal == null ? "none" : refuse(hello.get("code"));
+                s.getOutputStream().write(Wire.encode(error == null ? journal.get() : Wire.map("ok", "0", "error", error)));
             } else if ("control".equals(hello.get("type"))) {
                 control(s, hello.get("code"), hello.get("app"), "1".equals(hello.get("auto")));
             }
@@ -146,21 +176,21 @@ final class LinkServer implements Closeable {
     }
 
     private void control(Socket s, String given, String app, boolean auto) throws IOException {
-        String error = null;
-        synchronized (lock) {
-            long now = System.nanoTime() / 1_000_000;
-            if (badCodes >= MAX_BAD_CODES && now < lockedUntil) {
-                error = "locked";
-            } else if (!code.equals(given)) {
-                error = "code";
-                if (given != null && !given.isEmpty() && ++badCodes >= MAX_BAD_CODES) {
-                    lockedUntil = now + LOCK_MS;
-                }
+        Runnable knock = door;
+        if (knock != null) {
+            // Phones also look in by themselves, and that mustn't open anything.
+            if (auto) {
+                s.getOutputStream().write(Wire.encode(
+                        Wire.map("ok", "0", "error", "busy", "id", id, "name", name)));
             } else {
-                badCodes = 0;
-                // Nobody asked for this connection, so it mustn't push another device out.
-                if (auto && control != null) error = "busy";
+                knock.run();
             }
+            return;
+        }
+        String error = refuse(given);
+        // Nobody asked for this connection, so it mustn't push another device out.
+        synchronized (lock) {
+            if (error == null && auto && control != null) error = "busy";
         }
         if (error != null) {
             s.getOutputStream().write(Wire.encode(

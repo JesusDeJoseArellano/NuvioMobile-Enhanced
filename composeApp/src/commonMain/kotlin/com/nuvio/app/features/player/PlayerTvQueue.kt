@@ -7,14 +7,22 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import com.nuvio.app.features.autosync.AutoSyncPreferencesRepository
+import com.nuvio.app.features.autosync.AutoSyncSubtitleCandidate
+import com.nuvio.app.features.autosync.AutomaticSubtitleSync
+import com.nuvio.app.features.autosync.toAutoSyncDetails
+import com.nuvio.app.features.autosync.toTvTiming
 import com.nuvio.app.features.details.MetaVideo
 import com.nuvio.app.features.player.skip.NextEpisodeInfo
 import com.nuvio.app.features.player.skip.PlayerNextEpisodeRules
-import com.nuvio.app.features.player.skip.TvSkip
+import com.nuvio.app.features.player.skip.SkipInterval
+import com.nuvio.app.features.player.skip.TvVideoInfo
 import com.nuvio.app.features.player.skip.toTvSkips
 import com.nuvio.app.features.streams.StreamItem
 import com.nuvio.app.features.watching.application.WatchingActions
+import com.nuvio.app.features.watchprogress.TvWatchJournal
 import com.nuvio.app.features.watchprogress.buildPlaybackVideoId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -26,6 +34,7 @@ private const val TV_QUEUE_SIZE = 3
 private const val TV_QUEUE_START_DELAY_MS = 8_000L
 private const val TV_QUEUE_SEARCH_LIMIT_MS = 150_000L
 private const val TV_SKIPS_LIMIT_MS = 12_000L
+private const val TV_SUBTITLE_LIMIT_MS = 60_000L
 private const val TV_NEXT_ANSWER_LIMIT_MS = 10_000L
 private const val TV_GONE_DELAY_MS = 1_500L
 private const val TV_FINISHED_DELAY_MS = 20_000L
@@ -38,8 +47,12 @@ data class TvQueueItem(
     val responseHeaders: Map<String, String>,
     val streamType: String?,
     val title: String,
-    val skips: List<TvSkip> = emptyList(),
+    val info: TvVideoInfo = TvVideoInfo(),
+    val subtitle: TvQueueSubtitle? = null,
 )
+
+/** An add-on subtitle in the language that is on now, already fitted to the next episode's video. */
+data class TvQueueSubtitle(val url: String, val timing: String, val selectionKey: String)
 
 /**
  * The TV went on without being told to. [videoId] is the episode it plays now or, with [stopped],
@@ -131,7 +144,9 @@ internal fun PlayerScreenRuntime.BindTvQueueEffects(shuffled: Boolean) {
         while (tvQueue.size < size) {
             val episode = episodeAfterTvQueue(shuffled) ?: break
             val stream = findStreamForTvQueue(episode) ?: break
-            val item = tvQueueItem(stream, episode)?.copy(skips = tvSkipsOf(episode)) ?: break
+            val item = tvQueueItem(stream, episode)?.let {
+                it.copy(info = tvInfoOf(episode, stream), subtitle = tvSubtitleFor(episode, it))
+            } ?: break
             tvQueue = tvQueue + TvQueuedEpisode(item, stream, episode)
             playerController?.setTvQueue(tvQueue.map { it.item })
         }
@@ -194,17 +209,88 @@ private suspend fun PlayerScreenRuntime.findStreamForTvQueue(episode: MetaVideo)
     }
 }
 
-private suspend fun PlayerScreenRuntime.tvSkipsOf(episode: MetaVideo): List<TvSkip> {
-    if (!playerSettingsUiState.skipIntroEnabled) return emptyList()
-    val videoId = buildPlaybackVideoId(
-        parentMetaId = parentMetaId,
-        seasonNumber = episode.season,
-        episodeNumber = episode.episode,
-        fallbackVideoId = episode.id,
+/** Which parts the TV may skip in a video. Not in a party, where everyone skips together. */
+internal fun PlayerScreenRuntime.tvVideoInfo(intervals: List<SkipInterval>, durationMs: Long = 0L): TvVideoInfo {
+    val settings = playerSettingsUiState
+    if (!settings.skipIntroEnabled || isPartySynced) return TvVideoInfo()
+    return TvVideoInfo(
+        skips = intervals.toTvSkips(settings.autoSkipSegmentTypes, settings.skipIntroOffsetSeconds, durationMs),
+        autoKinds = settings.autoSkipSegmentTypes.mapTo(mutableSetOf()) { it.storedValue },
+        // A film's last chapter often hides a scene after the credits.
+        readChapters = isSeries,
     )
-    return withTimeoutOrNull(TV_SKIPS_LIMIT_MS) {
-        resolveCreditsMarkerIntervals(isMovie = false, vid = videoId, season = episode.season, episode = episode.episode)
-    }.orEmpty().toTvSkips(playerSettingsUiState.autoSkipSegmentTypes, playerSettingsUiState.skipIntroOffsetSeconds)
+}
+
+private fun PlayerScreenRuntime.playbackVideoId(episode: MetaVideo): String = buildPlaybackVideoId(
+    parentMetaId = parentMetaId,
+    seasonNumber = episode.season,
+    episodeNumber = episode.episode,
+    fallbackVideoId = episode.id,
+)
+
+private suspend fun PlayerScreenRuntime.tvInfoOf(episode: MetaVideo, stream: StreamItem): TvVideoInfo {
+    val videoId = playbackVideoId(episode)
+    val intervals = if (playerSettingsUiState.skipIntroEnabled) {
+        withTimeoutOrNull(TV_SKIPS_LIMIT_MS) {
+            resolveCreditsMarkerIntervals(isMovie = false, vid = videoId, season = episode.season, episode = episode.episode)
+        }.orEmpty()
+    } else {
+        emptyList()
+    }
+    val track = if (shouldTrackWatchProgress) {
+        TvWatchJournal.describe(
+            playbackSession.copy(
+                videoId = episode.id.takeIf { it.isNotBlank() } ?: videoId,
+                seasonNumber = episode.season,
+                episodeNumber = episode.episode,
+                episodeTitle = episode.title,
+                episodeThumbnail = episode.thumbnail,
+                providerName = stream.addonName,
+                providerAddonId = stream.addonId,
+            ),
+        )
+    } else {
+        ""
+    }
+    return tvVideoInfo(intervals).copy(track = track)
+}
+
+/** Without this, the TV only has the subtitles inside the next video. */
+private suspend fun PlayerScreenRuntime.tvSubtitleFor(episode: MetaVideo, item: TvQueueItem): TvQueueSubtitle? {
+    val current = selectedAddonSubtitle ?: return null
+    val found = loadAddonSubtitles(addonSubtitleRequests(activeAddonSubtitleType, playbackVideoId(episode)))
+        .filter { SubtitleLanguageMatching.matchesLanguageCode(it.language, current.language) }
+    val best = found.firstOrNull { it.addonName == current.addonName } ?: found.firstOrNull() ?: return null
+    AutoSyncPreferencesRepository.ensureLoaded()
+    val fitted = if (AutoSyncPreferencesRepository.preferredSubtitleAutoSyncOnStart.value) {
+        try {
+            withTimeoutOrNull(TV_SUBTITLE_LIMIT_MS) {
+                AutomaticSubtitleSync.findTimelineRetime(
+                    sourceKey = item.url,
+                    sourceHeaders = item.headers,
+                    selectedSubtitleUrl = best.url,
+                    selectedSubtitleHeaders = emptyMap(),
+                    preferredLanguage = best.language,
+                    alternativeSubtitles = found.filter { it.url != best.url }.map {
+                        AutoSyncSubtitleCandidate(url = it.url, language = it.language, name = it.addonName ?: it.display)
+                    },
+                    allowLiveReference = false,
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+    } else {
+        null
+    }
+    val url = fitted?.subtitleUrl ?: best.url
+    return TvQueueSubtitle(
+        url = url,
+        timing = fitted?.timeline?.toAutoSyncDetails(url, applied = true)?.toTvTiming().orEmpty(),
+        selectionKey = found.firstOrNull { it.url == url }?.selectionKey ?: url,
+    )
 }
 
 private fun PlayerScreenRuntime.tvQueueItem(stream: StreamItem, episode: MetaVideo): TvQueueItem? {
@@ -274,6 +360,7 @@ internal fun PlayerScreenRuntime.onTvMovedOn(move: TvMovedOn) {
     activeInitialPositionMs = 0L
     activeInitialProgressFraction = null
     tvPickedTracksFor = target.episode.id
+    tvPickedSubtitle = target.item.subtitle?.selectionKey
     tvQueueVideoId = target.episode.id
     tvQueue = rest
     tvMoveHandled = false

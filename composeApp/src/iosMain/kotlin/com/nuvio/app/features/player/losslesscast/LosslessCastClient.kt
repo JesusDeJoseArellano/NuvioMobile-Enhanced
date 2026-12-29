@@ -3,7 +3,6 @@ package com.nuvio.app.features.player.losslesscast
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -85,6 +84,15 @@ internal data class LosslessCastTracks(
     val text: List<LosslessCastTrack>,
 )
 
+/** A line of the TV's watch log. */
+internal data class LosslessCastWatched(
+    val track: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val ended: Boolean,
+    val ageMs: Long,
+)
+
 internal object LosslessCastWire {
     private const val HEX = "0123456789ABCDEF"
 
@@ -163,7 +171,7 @@ private class LineReader(private val socket: LosslessCastSocket) {
     }
 
     private companion object {
-        const val MAX_LINE = 65_536
+        const val MAX_LINE = 1 shl 20 // a watch log can be long
     }
 }
 
@@ -175,6 +183,9 @@ internal class LosslessCastClient(
     private val onReconnected: (LosslessCastStatus?) -> Unit,
     private val onClosed: () -> Unit,
     private val onTracks: (LosslessCastTracks) -> Unit = {},
+    private val onReport: (String) -> Unit = {},
+    /** True while someone looks at this app. Otherwise a lost TV is given more time. */
+    private val isWatched: () -> Boolean = { true },
 ) {
     private class Link(val socket: LosslessCastSocket, val reader: LineReader, val session: String) {
         val outgoing = Channel<ByteArray>(Channel.UNLIMITED)
@@ -273,6 +284,7 @@ internal class LosslessCastClient(
                             break
                         }
                         if (message["event"] == "tracks" && !closed) onTracks(message.toTracks())
+                        if (message["event"] == "report" && !closed) onReport(message["text"].orEmpty())
                         if ("event" !in message && !closed) onStatus(message.toStatus())
                     }
                 } finally {
@@ -297,12 +309,16 @@ internal class LosslessCastClient(
     }
 
     private suspend fun reconnect(): Link? {
-        val began = TimeSource.Monotonic.markNow()
-        while (!closed && began.elapsedNow() < 60.seconds) {
+        // iOS stops this app now and then while the phone is locked, so the clock says little here.
+        // Only tries count, and hardly those that nobody waits for.
+        var left = 40f
+        while (!closed && left > 0f) {
             try {
                 return open(device.host, code).second
             } catch (_: LosslessCastException) {
-                delay(1.5.seconds)
+                val watched = isWatched()
+                left -= if (watched) 1f else 0.2f
+                delay(if (watched) 1.5.seconds else 8.seconds)
             } catch (_: LosslessCastCodeException) {
                 return null
             }
@@ -408,11 +424,41 @@ internal class LosslessCastClient(
 
         /** Since this version the TV turns away an automatic connection while another device has it. */
         const val AUTO_VERSION = 6
+        /** Since this version the TV has a watch log, a Skip button and problem reports. */
+        const val JOURNAL_VERSION = 8
+
         /** Since this version the TV skips parts and moves subtitles by itself. */
         const val SKIPS_VERSION = 7
         private const val MIN_VERSION = 3
         private const val SPARE_CONNECTIONS = 3
         private const val SILENCE_SECONDS = 10
+
+        /** Asks a TV what was watched there, without taking it over. Null when it can't tell. */
+        suspend fun readJournal(sockets: LosslessCastSocketFactory, host: String, code: String): List<LosslessCastWatched>? {
+            val socket = try {
+                sockets.open(host, PORT)
+            } catch (_: LosslessCastIoException) {
+                return null
+            }
+            try {
+                socket.write(LosslessCastWire.encode("type" to "journal", "code" to code))
+                val answer = LineReader(socket).next(SILENCE_SECONDS) ?: return null
+                if (answer["ok"] != "1") return null
+                return (0 until (answer["rows"]?.toIntOrNull() ?: 0)).mapNotNull { i ->
+                    LosslessCastWatched(
+                        track = answer["track$i"].orEmpty().ifEmpty { return@mapNotNull null },
+                        positionMs = answer["at$i"]?.toLongOrNull() ?: 0L,
+                        durationMs = answer["of$i"]?.toLongOrNull() ?: 0L,
+                        ended = answer["end$i"] == "1",
+                        ageMs = answer["age$i"]?.toLongOrNull() ?: 0L,
+                    )
+                }
+            } catch (_: LosslessCastIoException) {
+                return null
+            } finally {
+                socket.close()
+            }
+        }
 
         private fun Map<String, String>.toTracks() = LosslessCastTracks(
             key = this["key"].orEmpty(),

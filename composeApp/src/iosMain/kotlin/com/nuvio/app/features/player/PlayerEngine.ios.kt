@@ -41,7 +41,7 @@ import com.nuvio.app.features.player.losslesscast.LosslessCastHub
 import com.nuvio.app.features.player.losslesscast.LosslessPlayerCast
 import com.nuvio.app.features.player.losslesscast.LosslessPlayerCastOverlay
 import com.nuvio.app.features.player.losslesscast.LosslessPlayerCastSource
-import com.nuvio.app.features.player.skip.TvSkip
+import com.nuvio.app.features.player.skip.TvVideoInfo
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlinx.coroutines.delay
@@ -627,8 +627,8 @@ actual fun PlatformPlayerSurface(
                 )
             }
 
-            override fun setTvSkips(skips: List<TvSkip>) {
-                cast?.setSkips(skips)
+            override fun setTvInfo(info: TvVideoInfo) {
+                cast?.setInfo(info)
             }
 
             override fun setSubtitleDelayMs(delayMs: Int) {

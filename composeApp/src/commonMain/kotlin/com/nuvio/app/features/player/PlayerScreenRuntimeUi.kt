@@ -1,5 +1,7 @@
 package com.nuvio.app.features.player
 
+import com.nuvio.app.core.auth.isAnonymous
+import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.features.watching.application.WatchingState
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.player.skip.creditsStartSeconds
@@ -685,7 +687,7 @@ private fun PlayerScreenRuntime.RenderPlayerControls(
             onBack = {
                 exitPlayer()
             },
-            onPartyClick = if (PartyRepository.available.collectAsStateWithLifecycle().value) {
+            onPartyClick = if (PartyRepository.available.collectAsStateWithLifecycle().value && !AuthRepository.state.value.isAnonymous) {
                 { openPartyPanel() }
             } else {
                 null

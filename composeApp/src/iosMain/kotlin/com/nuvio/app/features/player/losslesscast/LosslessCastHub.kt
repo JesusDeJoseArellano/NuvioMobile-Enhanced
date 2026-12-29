@@ -7,6 +7,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nuvio.app.core.logging.InAppLogger
 import com.nuvio.app.features.player.TvChoice
+import com.nuvio.app.features.watchprogress.TvWatchJournal
+import com.nuvio.app.features.watchprogress.TvWatchedRow
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.resume
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -29,24 +31,32 @@ import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
 import platform.Foundation.NSData
+import platform.Foundation.NSDate
 import platform.Foundation.NSHTTPURLResponse
 import platform.Foundation.NSMutableURLRequest
+import platform.Foundation.NSNotificationCenter
+import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLSession
 import platform.Foundation.NSUUID
 import platform.Foundation.NSUserDefaults
 import platform.Foundation.dataTaskWithRequest
 import platform.Foundation.setValue
+import platform.Foundation.timeIntervalSince1970
+import platform.UIKit.UIActivityViewController
 import platform.UIKit.UIAlertAction
 import platform.UIKit.UIAlertActionStyleCancel
 import platform.UIKit.UIAlertActionStyleDefault
 import platform.UIKit.UIAlertController
 import platform.UIKit.UIAlertControllerStyleAlert
 import platform.UIKit.UIApplication
+import platform.UIKit.UIApplicationDidBecomeActiveNotification
+import platform.UIKit.UIApplicationDidEnterBackgroundNotification
 import platform.UIKit.UIKeyboardTypeDecimalPad
 import platform.UIKit.UIKeyboardTypeNumberPad
 import platform.UIKit.UITextField
 import platform.UIKit.UIViewController
+import platform.UIKit.popoverPresentationController
 import platform.CoreCrypto.CC_SHA256
 import platform.CoreCrypto.CC_SHA256_DIGEST_LENGTH
 import platform.posix.memcpy
@@ -70,6 +80,8 @@ internal data class LosslessCastRequest(
     val subtitleMimeType: String?,
     /** Asked for when the video is sent, because it can change until then. */
     val extras: () -> List<Pair<String, Any>> = { emptyList() },
+    /** True when the TV can fetch the subtitle by itself. */
+    val subtitleOnline: Boolean = false,
 )
 
 /** A video waiting on the TV. [id] is the episode, [key] the name the TV reports it by. */
@@ -94,10 +106,13 @@ internal object LosslessCastHub {
     private const val LAST_TV = "lossless_caster_last_tv"
     private const val LAST_ADDRESS = "lossless_caster_last_address"
     private const val SAVED_TV_LIMIT_MS = 3_000L
+    private const val HEARD = "lossless_caster_heard"
+    private const val APPLIED = "lossless_caster_applied"
+    private const val LOST_AGAIN_MS = 4_000L
     private const val STOP_DELAY_MS = 1_200L
 
     /** The version of the TV app that comes with this app. */
-    private const val APP_VERSION = 7
+    private const val APP_VERSION = 8
     private const val APP_FILE = "files/LosslessCasterTV.apk"
     private val REST_AFTER_DISCONNECT = 15.minutes
     private const val MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
@@ -115,6 +130,11 @@ internal object LosslessCastHub {
     /** After someone disconnects, the TV isn't connected by itself again for a while. */
     private var restUntil: TimeMark? = null
     private var updateOffered = false
+    private var isStarted = false
+    private var readingLog: Job? = null
+    private var heardAt = 0L
+    private var awaitsReport = false
+    @Volatile private var isWatched = true
     @Volatile private var appUpdate: Pair<String, ByteArray>? = null
 
     /** What the TV said there is to choose from. */
@@ -137,6 +157,57 @@ internal object LosslessCastHub {
     var movedTo: Pair<LosslessCastQueued, LosslessCastStatus>? = null
 
     val canQueue: Boolean get() = playsWithoutPhone && (client?.version ?: 0) >= LosslessCastClient.QUEUE_VERSION
+
+    val tvHasLog: Boolean get() = (client?.version ?: 0) >= LosslessCastClient.JOURNAL_VERSION
+
+    /** Called when the app starts. Asks the TV what was watched whenever someone comes back to this app. */
+    fun start() {
+        if (isStarted) return
+        isStarted = true
+        val center = NSNotificationCenter.defaultCenter
+        center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue) { _ ->
+            isWatched = true
+            readLog()
+        }
+        center.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, NSOperationQueue.mainQueue) { _ ->
+            isWatched = false
+        }
+    }
+
+    private fun nowMs(): Long = (NSDate().timeIntervalSince1970 * 1_000.0).toLong()
+
+    /** This phone follows the TV itself up to now, so the TV's log has nothing to add. */
+    fun heard() {
+        val now = nowMs()
+        if (now - heardAt < 5_000L) return
+        heardAt = now
+        NSUserDefaults.standardUserDefaults.setDouble(now.toDouble(), forKey = HEARD)
+    }
+
+    /** [again] takes what was taken before once more, after a player here wrote down an older position. */
+    private fun readLog(again: Boolean = false) {
+        if (readingLog?.isActive == true && !again) return
+        val tv = savedTv() ?: return
+        val code = savedCode(tv.id) ?: return
+        readingLog = scope.launch {
+            if (again) delay(LOST_AGAIN_MS)
+            var rows: List<LosslessCastWatched>? = null
+            for (attempt in 1..4) { // Wi-Fi may still be waking up
+                rows = withContext(Dispatchers.IO) { LosslessCastClient.readJournal(PosixSockets, tv.host, code) }
+                if (rows != null) break
+                delay(2_000L)
+            }
+            val now = nowMs()
+            val found = rows?.map { TvWatchedRow(it.track, it.positionMs, it.durationMs, it.ended, now - it.ageMs) }
+                ?.takeIf { it.isNotEmpty() } ?: return@launch
+            val defaults = NSUserDefaults.standardUserDefaults
+            val heard = defaults.doubleForKey(HEARD).toLong()
+            val applied = if (again) 0L else defaults.doubleForKey(APPLIED).toLong()
+            // Nothing from before this phone knew about the log.
+            TvWatchJournal.apply(found, maxOf(heard, applied))
+            defaults.setDouble(found.maxOf { it.watchedAtMs }.toDouble(), forKey = APPLIED)
+        }
+    }
 
     val tvSkipsParts: Boolean get() = (client?.version ?: 0) >= LosslessCastClient.SKIPS_VERSION
 
@@ -188,9 +259,32 @@ internal object LosslessCastHub {
                     } else {
                         null
                     },
+                    getString(Res.string.player_cast_tv_report) to { askForReport() },
                 ),
             )
         }
+    }
+
+    // ---- when something goes wrong
+    private fun askForReport() {
+        awaitsReport = true
+        if (tvHasLog) command("cmd" to "report")
+        scope.launch {
+            delay(3_000L)
+            shareReport("The TV did not answer")
+        }
+    }
+
+    private fun shareReport(tvReport: String) {
+        if (!awaitsReport) return
+        awaitsReport = false
+        val phone = InAppLogger.dump().lines().filterNot { "http://" in it || "https://" in it }.takeLast(300)
+        val text = "Nuvio casting report\nTV app version: ${client?.version}\n\n--- TV\n$tvReport\n\n--- Phone\n" +
+            phone.joinToString("\n")
+        val sheet = UIActivityViewController(activityItems = listOf(text), applicationActivities = null)
+        val top = topViewController() ?: return
+        sheet.popoverPresentationController?.sourceView = top.view
+        top.presentViewController(sheet, animated = true, completion = null)
     }
 
     /** Fills the list ahead of time. */
@@ -291,9 +385,12 @@ internal object LosslessCastHub {
                     queued = emptyList()
                     offered = emptyMap()
                     observer?.onTvGone(resumeHere = !playsWithoutPhone)
+                    readLog(again = true)
                 }
             },
             onTracks = { report -> ifCurrent { tracks = report } },
+            onReport = { text -> ifCurrent { shareReport(text) } },
+            isWatched = { isWatched },
         )
         return made
     }
@@ -395,7 +492,8 @@ internal object LosslessCastHub {
                 made.connect(host, code)
                 return
             } catch (problem: LosslessCastException) {
-                if (problem.reason != LosslessCastException.Reason.Unreachable || attempt++ >= 5) throw problem
+                // The app on the TV may also just be opening.
+                if (problem.reason != LosslessCastException.Reason.Unreachable || attempt++ >= 8) throw problem
                 delay(1_500L)
             }
         }
@@ -461,7 +559,8 @@ internal object LosslessCastHub {
             "sub" to subtitleKey,
         )
         request.mimeType?.let { fields += "mime" to it }
-        if (subtitleKey.isNotEmpty()) request.subtitleMimeType?.let { fields += "submime" to it }
+        if (subtitleKey.isNotEmpty() || request.subtitleOnline) request.subtitleMimeType?.let { fields += "submime" to it }
+        if (request.subtitleOnline) request.subtitleUrl?.let { fields += "suburl" to it }
         if (direct) {
             fields += "url" to request.url
             fields += "headers" to LosslessCastWire.text(request.headers.toList())

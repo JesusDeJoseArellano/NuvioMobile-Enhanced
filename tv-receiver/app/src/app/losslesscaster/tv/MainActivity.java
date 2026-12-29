@@ -1,6 +1,8 @@
 package app.losslesscaster.tv;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -35,6 +37,8 @@ import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -42,9 +46,19 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import androidx.media3.extractor.Extractor;
+import androidx.media3.extractor.ExtractorsFactory;
+import androidx.media3.extractor.mkv.MatroskaExtractor;
 import androidx.media3.ui.CaptionStyleCompat;
 import androidx.media3.ui.PlayerView;
 import androidx.media3.ui.SubtitleView;
+import io.github.peerless2012.ass.media.AssHandler;
+import io.github.peerless2012.ass.media.AssHandlerConfig;
+import io.github.peerless2012.ass.media.extractor.AssMatroskaExtractor;
+import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory;
+import io.github.peerless2012.ass.media.type.AssRenderType;
+import io.github.peerless2012.ass.media.widget.AssSubtitleView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -55,15 +69,18 @@ import java.net.NetworkInterface;
 import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.IntConsumer;
 
 public final class MainActivity extends Activity implements LinkServer.Listener, Player.Listener,
-        AnalyticsListener, PcPlayer.Remote, Library.Listener {
+        AnalyticsListener, PcPlayer.Remote, Library.Listener, Controls.Host {
     private static final long GRACE_MS = 90_000; // how long to wait for the PC to come back
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -76,6 +93,12 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     private TextView infoView;
     private TextView panel;
     private TextView hint;
+    private TextView offerView;
+    private Controls bar;
+    private Recents recents;
+    private Journal journal;
+    private AssHandler styled;
+    private View styledView;
     private Library library;
     private ExoPlayer player;
     private PcPlayer controls;
@@ -98,6 +121,21 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     private String finished = "";
     private final Skips skips = new Skips();
     private long skipTarget = -1;
+    private Map<String, String> video = Collections.emptyMap(); // the message that started it
+    private Skips.Part offered;
+    private long offeredAt;
+    private long savedAt;
+    private int chaptersFor;
+    private long idleSince;
+    private int retries;
+    private long retriedAt;
+    private boolean retrying;
+    private final RateMeter meter = new RateMeter();
+    private volatile boolean metering;
+    private boolean settling;     // the screen is changing its refresh rate
+    private boolean playAfter;
+    private final Runnable settled = this::settled;
+    private final ArrayDeque<String> notes = new ArrayDeque<>();
     private volatile boolean live;
     private boolean online;      // streaming from the internet, so the paired device may leave
     private String partner = "pc";
@@ -117,6 +155,10 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     private boolean matchRate;
     private boolean showInfo;
     private int panelRow;
+    private boolean styles;
+    private List<String> choices;  // a list to pick from, in the panel
+    private String choiceTitle = "";
+    private IntConsumer choose;
 
     // For the info screen
     private Format videoFormat;
@@ -133,6 +175,10 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         subSize = prefs.getInt("subSize", 100);
         subHeight = prefs.getInt("subHeight", 8);
         matchRate = prefs.getBoolean("matchRate", true);
+        styles = prefs.getBoolean("styles", true);
+        recents = new Recents(prefs);
+        journal = new Journal(prefs);
+        distrustStyles();
         id = prefs.getString("id", null);
         code = prefs.getString("code", null);
         if (id == null || code == null) {
@@ -140,19 +186,28 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
             code = String.format("%06d", new SecureRandom().nextInt(1_000_000));
             prefs.edit().putString("id", id).putString("code", code).apply();
         }
-        name = Settings.Global.getString(getContentResolver(), "device_name");
-        if (name == null || name.isEmpty()) name = Build.MODEL;
+        name = deviceName(this);
+        if (Build.VERSION.SDK_INT >= 27) { // so that casting can wake the TV
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         playerView = new PlayerView(this);
-        playerView.setShowSubtitleButton(true);
-        playerView.setShowNextButton(true);
-        playerView.setShowPreviousButton(true);
+        playerView.setUseController(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
-        playerView.setControllerAutoShow(false);
         playerView.setVisibility(View.GONE);
         root.addView(playerView, new FrameLayout.LayoutParams(-1, -1));
+        bar = new Controls(this, this);
+        root.addView(bar, new FrameLayout.LayoutParams(-1, -1));
+        offerView = text("", 18, 0xFF0E1116, true, 0);
+        offerView.setBackgroundColor(Color.WHITE);
+        offerView.setPadding(dp(20), dp(12), dp(20), dp(12));
+        offerView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams corner = place(Gravity.BOTTOM | Gravity.END);
+        corner.bottomMargin = dp(72);
+        root.addView(offerView, corner);
         waiting = buildWaiting();
         root.addView(waiting, new FrameLayout.LayoutParams(-1, -1));
         infoView = overlay(14);
@@ -163,9 +218,46 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         root.addView(banner, place(Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         styleSubtitles();
         setContentView(root);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         root.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+    }
+
+    static String deviceName(Context c) {
+        String name = Settings.Global.getString(c.getContentResolver(), "device_name");
+        return name == null || name.isEmpty() ? Build.MODEL : name;
+    }
+
+    /** Styled subtitles run native code. If that ever took the app down, plain ones are used from then on. */
+    private void distrustStyles() {
+        if (!prefs.getBoolean("stylesBusy", false)) return;
+        prefs.edit().putBoolean("stylesBusy", false).apply();
+        if (Build.VERSION.SDK_INT < 30) return;
+        List<ApplicationExitInfo> exits = getSystemService(ActivityManager.class)
+                .getHistoricalProcessExitReasons(getPackageName(), 0, 1);
+        if (!exits.isEmpty() && exits.get(0).getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+            styles = false;
+            prefs.edit().putBoolean("styles", false).apply();
+            note("Styled subtitles were turned off after a crash");
+        }
+    }
+
+    /** Kept for a problem report. Never holds addresses, which can contain passwords. */
+    private void note(String s) {
+        notes.add(String.format("%tT ", System.currentTimeMillis()) + s);
+        while (notes.size() > 150) notes.poll();
+    }
+
+    /** The TV may show its screensaver unless something plays or was only just paused. */
+    private void stayAwake() {
+        long now = System.currentTimeMillis();
+        boolean busy = !key.isEmpty() && (player.isPlaying() || settling
+                || player.getPlaybackState() == Player.STATE_BUFFERING);
+        if (busy || idleSince == 0) idleSince = now;
+        boolean on = busy || now - idleSince < 5 * 60_000;
+        int flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        if (on == ((getWindow().getAttributes().flags & flag) != 0)) return;
+        if (on) getWindow().addFlags(flag);
+        else getWindow().clearFlags(flag);
     }
 
     private TextView overlay(int sp) {
@@ -297,8 +389,11 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
             multicast.setReferenceCounted(false);
             multicast.acquire(); // lets the TV hear the PC looking for it
         }
+        Doorman.appOpen(this, true);
+        idleSince = 0;
         try {
             link = new LinkServer(id, name, code, this);
+            link.setJournal(() -> Journal.answer(prefs));
             if (announcer == null) announcer = new Announcer(this);
             announcer.start(name);
             note.setText("Waiting for your PC or phone");
@@ -306,12 +401,13 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
             note.setText("Couldn't start: " + e.getMessage() + ". Close and reopen this app.");
         }
         sources = new Sources(link);
-        subtitleClock = new SubtitleClock(this);
+        styled = styles ? new AssHandler(AssRenderType.OVERLAY_CANVAS, new AssHandlerConfig(2000, 32, 1920 * 1080)) : null;
+        subtitleClock = new SubtitleClock(this, styled);
         subtitleClock.setEnableDecoderFallback(true);
         // Decodes DTS and TrueHD here when neither the device nor the sound system can.
         subtitleClock.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON);
         player = new ExoPlayer.Builder(this, subtitleClock)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(this)
+                .setMediaSourceFactory(mediaSources()
                         .setDataSourceFactory(sources)
                         .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy() {
                             // A plain file can be picked up again after a network drop. A stream
@@ -328,16 +424,68 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 .setSeekForwardIncrementMs(10_000)
                 .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                 .build();
+        if (styled != null) {
+            SubtitleView view = playerView.getSubtitleView();
+            if (view != null) {
+                styledView = new AssSubtitleView(this, styled);
+                view.addView(styledView, new ViewGroup.LayoutParams(-1, -1));
+            }
+            styled.init(player);
+        }
         player.addListener(this);
         player.addAnalyticsListener(this);
+        player.setVideoFrameMetadataListener((timeUs, releaseNs, format, mediaFormat) -> {
+            if (!metering) return;
+            float fps = meter.add(timeUs);
+            if (fps <= 0) return;
+            metering = false;
+            onMain(() -> matchTo(fps));
+        });
         controls = new PcPlayer(player, this);
         playerView.setPlayer(controls);
         showLibrary();
         main.post(ticker);
     }
 
+    private DefaultMediaSourceFactory mediaSources() {
+        if (styled == null) return new DefaultMediaSourceFactory(this);
+        AssSubtitleParserFactory parsers = new AssSubtitleParserFactory(styled);
+        ExtractorsFactory extractors = () -> {
+            Extractor[] all = new DefaultExtractorsFactory().createExtractors();
+            for (int i = 0; i < all.length; i++) {
+                if (all[i] instanceof MatroskaExtractor) all[i] = new AssMatroskaExtractor(parsers, styled, 0);
+            }
+            return all;
+        };
+        return new DefaultMediaSourceFactory(this, extractors).setSubtitleParserFactory(parsers);
+    }
+
+    /** The video turned out to have this frame rate, which nobody had said before. */
+    private void matchTo(float fps) {
+        note("Frame rate " + fps);
+        if (key.isEmpty() || !matchRate || !setRate(fps)) return;
+        // The screen goes dark for a moment, so wait instead of missing a part.
+        settling = true;
+        playAfter = player.getPlayWhenReady();
+        player.pause();
+        main.removeCallbacks(settled);
+        main.postDelayed(settled, 2500);
+    }
+
+    private void settled() {
+        if (!settling) return;
+        settling = false;
+        if (player != null && playAfter) player.play();
+    }
+
+    private void unsettle() {
+        settling = false;
+        main.removeCallbacks(settled);
+    }
+
     @Override protected void onStop() {
         super.onStop();
+        remember();
         main.removeCallbacksAndMessages(null);
         if (announcer != null) announcer.stop();
         if (link != null) {
@@ -345,15 +493,25 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
             link = null;
         }
         controls.cancel();
+        unsettle();
+        metering = false;
         playerView.setPlayer(null);
         player.release();
         player = null;
+        if (styled != null) {
+            if (styledView != null) ((ViewGroup) styledView.getParent()).removeView(styledView);
+            styledView = null;
+            styled.release();
+            styled = null;
+        }
+        prefs.edit().putBoolean("stylesBusy", false).apply();
         key = "";
         failure = "";
         connected = false;
         resetRate();
         showPlayer(false);
         if (multicast != null && multicast.isHeld()) multicast.release();
+        Doorman.appOpen(this, false);
     }
 
     private void showPlayer(boolean on) {
@@ -365,18 +523,48 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
             panel.setVisibility(View.GONE);
             infoView.setVisibility(View.GONE);
             banner.setVisibility(View.GONE);
+            bar.hide();
+            offerView.setVisibility(View.GONE);
             if (library.getVisibility() == View.VISIBLE) library.requestFocus();
         }
     }
 
+    private boolean withPc() {
+        return connected && !"phone".equals(partner);
+    }
+
     private void showLibrary() {
-        boolean any = connected && library.getCount() > 0;
+        if (!withPc()) {
+            String rows = recents.rows();
+            if (!Doorman.allowed(this)) {
+                rows += "f\tsetup\tOpen by itself when you cast\tOff. Press OK to set it up";
+            }
+            library.show("", "", rows);
+        }
+        boolean any = library.getCount() > 0;
+        boolean had = library.getVisibility() == View.VISIBLE;
         library.setVisibility(any ? View.VISIBLE : View.GONE);
+        if (any && !had && key.isEmpty()) library.requestFocus();
         hint.setVisibility(any ? View.GONE : View.VISIBLE);
-        hint.setText(connected
-                ? "phone".equals(partner) ? "Choose something on your phone to play it here."
-                : "To browse your videos from here, add a folder under \"Shared folders\" on the PC."
-                : "Your videos will appear here when your PC is connected.");
+        hint.setText(withPc() ? "To browse your videos from here, add a folder under \"Shared folders\" on the PC."
+                : "Choose something on your phone to play it here.");
+    }
+
+    /** Asks for the permission to open over other apps, without which Android keeps the app closed. */
+    private void setUpDoorman() {
+        String where = "On this TV: Settings, Apps, Special app access, Display over other apps, Lossless Caster.";
+        for (Intent i : new Intent[] {
+                new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())),
+                new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)}) {
+            try {
+                startActivity(i);
+                note.setText("Allow Lossless Caster, then press Back.");
+                return;
+            } catch (RuntimeException e) {
+                // not every TV has this screen
+            }
+        }
+        note.setText(where);
     }
 
     // ---- asking the PC for things
@@ -389,6 +577,20 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     }
 
     @Override public void open(String id) {
+        if ("setup".equals(id)) {
+            setUpDoorman();
+            return;
+        }
+        if (id.startsWith(Recents.PREFIX)) {
+            Map<String, String> m = recents.load(id);
+            if (m == null) return;
+            queue.clear();
+            finished = "";
+            controls.setNext(false);
+            load(m, false);
+            report();
+            return;
+        }
         note.setText("Opening...");
         ask("event", "open", "id", id);
     }
@@ -456,6 +658,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         if (cmd == null) return;
         switch (cmd) {
             case "load":
+                remember();
                 queue.clear();
                 finished = "";
                 player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
@@ -472,16 +675,28 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 controls.setNext(false);
                 break;
             case "skips":
-                if (key.equals(m.get("key"))) skips.update(m.get("skips"));
+                if (!key.equals(m.get("key"))) break;
+                skips.update(m.get("skips"));
+                boolean unread = !"1".equals(video.get("chapters")) && "1".equals(m.get("chapters"));
+                for (String k : new String[] {"skips", "autoskip", "chapters", "track"}) {
+                    if (m.get(k) != null) video.put(k, m.get(k));
+                }
+                if (unread && chaptersFor == loads) readChapters();
                 break;
             case "subtiming":
-                if (key.equals(m.get("key"))) timeSubtitles(m);
+                if (!key.equals(m.get("key"))) break;
+                video.put("submap", m.get("submap"));
+                video.put("subdelay", m.get("subdelay"));
+                timeSubtitles(m);
                 break;
             case "next":
                 if (key.equals(m.get("after"))) advance();
                 break;
-            case "play": player.play(); break;
-            case "pause": player.pause(); break;
+            case "play": unsettle(); player.play(); break;
+            case "pause": unsettle(); player.pause(); break;
+            case "report":
+                ask("event", "report", "text", problemReport());
+                break;
             case "seek": player.seekTo(Long.parseLong(m.get("pos"))); break;
             case "stop": halt(); break;
             case "volume": setVolume(Float.parseFloat(m.get("level"))); break;
@@ -516,6 +731,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     private boolean advance() {
         Map<String, String> next = queue.poll();
         if (next == null) return false;
+        remember();
         String audio = null;
         String text = null;
         boolean hasText = false;
@@ -533,6 +749,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
                 .setPreferredAudioLanguage(audio)
                 .setPreferredTextLanguage(hasText ? text : null).build());
+        if (!hasText) next.remove("suburl"); // subtitles were turned off in the meantime
         load(next, hasText);
         controls.setNext(!queue.isEmpty());
         return true;
@@ -546,14 +763,35 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         subtitleClock.delayUs = (subDelay + sentDelay) * 1000L;
     }
 
-    /** Passes over an intro and the like. Works without the phone. */
+    /** Passes over an intro and the like, or offers to. Works without the phone. */
     private void skipParts() {
-        if (key.isEmpty() || !player.isPlaying()) return;
-        Skips.Part part = skips.at(player.getCurrentPosition());
-        if (part == null) return;
+        long position = key.isEmpty() ? 0 : player.getCurrentPosition();
+        Skips.Part offer = key.isEmpty() || !player.isPlaying() ? null : skips.offer(position);
+        if (offer != null) {
+            Skips.Part part = skips.at(position);
+            if (part != null) {
+                pass(part);
+                return;
+            }
+        }
+        if (offer != offered) {
+            offered = offer;
+            offeredAt = System.currentTimeMillis();
+        }
+        boolean show = offer != null && System.currentTimeMillis() - offeredAt < 12_000
+                && !bar.shown() && panel.getVisibility() != View.VISIBLE;
+        if (show) offerView.setText(offer.label() + "   OK");
+        offerView.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private void pass(Skips.Part part) {
         long end = player.getDuration();
         skipTarget = end > 0 ? Math.min(part.target, end) : part.target;
+        skips.visited(part.start);
+        note("Skip " + part.kind + " to " + skipTarget);
         player.seekTo(skipTarget);
+        offered = null;
+        offerView.setVisibility(View.GONE);
         switch (part.kind) {
             case "intro": say("Intro skipped", 2500); break;
             case "recap": say("Recap skipped", 2500); break;
@@ -566,6 +804,63 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 || player.getPlaybackState() == Player.STATE_IDLE) return;
         if (to.positionMs == skipTarget) skipTarget = -1;
         else skips.visited(to.positionMs);
+    }
+
+    /** Looks for an intro and credits among the chapters of the file itself. */
+    private void readChapters() {
+        if (!online || !"1".equals(video.get("chapters"))) return;
+        Uri address = Uri.parse(video.get("url"));
+        if (video.get("mime") != null && !video.get("mime").isEmpty()) return; // a playlist, not a file
+        String kinds = video.get("autoskip");
+        HashSet<String> auto = new HashSet<>(Arrays.asList((kinds == null ? "" : kinds).split("_")));
+        long duration = player.getDuration();
+        int turn = loads;
+        DataSource.Factory from = sources;
+        new Thread(() -> {
+            try {
+                List<Chapters.Chapter> found = Chapters.read((position, length) -> {
+                    DataSource d = from.createDataSource();
+                    try {
+                        d.open(new DataSpec(address, position, length));
+                        byte[] bytes = new byte[length];
+                        int size = 0;
+                        for (int n; size < length && (n = d.read(bytes, size, length - size)) >= 0; ) size += n;
+                        return Arrays.copyOf(bytes, size);
+                    } finally {
+                        d.close();
+                    }
+                });
+                List<Skips.Part> parts = Chapters.parts(found, duration, auto);
+                onMain(() -> {
+                    if (turn != loads) return;
+                    note(found.size() + " chapters, " + parts.size() + " to skip");
+                    skips.useChapters(parts);
+                });
+            } catch (IOException | RuntimeException e) {
+                onMain(() -> note("Chapters not read: " + e.getClass().getSimpleName()));
+            }
+        }, "caster-chapters").start();
+    }
+
+    /** Keeps the place in a stream, for the list on the waiting screen. */
+    private void remember() {
+        if (key.isEmpty() || player == null || player.getDuration() < 60_000) return;
+        savedAt = System.currentTimeMillis();
+        journal.save(video.get("track"), player.getCurrentPosition(), player.getDuration(),
+                player.getPlaybackState() == Player.STATE_ENDED);
+        if (!online) return;
+        recents.save(video, player.getCurrentPosition(), player.getDuration());
+    }
+
+    private String problemReport() {
+        StringBuilder b = new StringBuilder("TV: ").append(name).append(", Android ").append(Build.VERSION.RELEASE)
+                .append(", app ").append(LinkServer.VERSION).append(", opens by itself: ")
+                .append(Doorman.allowed(this)).append(", styled subtitles: ").append(styles)
+                .append("\nVideo: ").append(videoFormat).append("\nDecoder: ").append(videoDecoder)
+                .append("\nSound: ").append(audioFormat).append("\nOutput: ").append(audioOut)
+                .append("\nMissed frames: ").append(dropped).append('\n');
+        for (String n : notes) b.append(n).append('\n');
+        return b.toString();
     }
 
     private void load(Map<String, String> m, boolean keepText) {
@@ -582,6 +877,15 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         controls.configure(live, Long.parseLong(m.get("offset")), Long.parseLong(m.get("duration")),
                 "1".equals(m.get("previous")), "1".equals(m.get("next")));
         key = m.get("key");
+        video = m;
+        retries = 0;
+        retrying = false;
+        offered = null;
+        unsettle();
+        meter.reset();
+        metering = !live && Float.parseFloat(m.get("fps")) <= 0;
+        note("Load, start " + m.get("start"));
+        bar.setTitle(m.get("title"));
         failure = "";
         skips.reset(m.get("skips"));
         skipTarget = -1;
@@ -613,7 +917,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                     new MediaItem.SubtitleConfiguration.Builder(subOnline
                             ? Uri.parse(subAddress) : uri(sub))
                             .setMimeType(m.get("submime") == null ? MimeTypes.TEXT_VTT : m.get("submime"))
-                            .setLabel("Added subtitles")
+                            .setLabel("Added subtitles").setId("added")
                             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()));
         }
         player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
@@ -698,7 +1002,10 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     }
 
     private void halt() {
+        remember();
         loads++;
+        unsettle();
+        metering = false;
         queue.clear();
         main.removeCallbacks(giveUp);
         controls.configure(false, 0, 0, false, false);
@@ -708,7 +1015,8 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         failure = "";
         resetRate();
         showPlayer(false);
-        if (connected && !"phone".equals(partner)) browse(library.folder()); // refreshes the "watched" details
+        if (withPc()) browse(library.folder()); // refreshes the "watched" details
+        else showLibrary();
     }
 
     /** Leaves the player when nobody told us what to do next. */
@@ -730,8 +1038,29 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     // ---- player events
     @Override public void onPlayerError(PlaybackException e) {
         Throwable cause = e.getCause();
-        failure = e.getErrorCodeName() + (cause != null && cause.getMessage() != null
+        String why = e.getErrorCodeName() + (cause != null && cause.getMessage() != null
                 ? ": " + cause.getMessage() : "");
+        note("Error " + e.getErrorCodeName() + (cause == null ? "" : " " + cause.getClass().getSimpleName()));
+        long now = System.currentTimeMillis();
+        if (now - retriedAt > 60_000) retries = 0;
+        boolean network = e.errorCode >= 2000 && e.errorCode < 3000;
+        int most = network ? 6 : 1;
+        if (!live && !key.isEmpty() && retries < most) {
+            // Most breaks heal by themselves. The player keeps its place.
+            retries++;
+            retriedAt = now;
+            retrying = true;
+            int turn = loads;
+            if (retries > 1) say("Connection trouble. Trying again...", 0);
+            report();
+            main.postDelayed(() -> {
+                if (player == null || turn != loads) return;
+                retrying = false;
+                player.prepare();
+            }, network ? Math.min(15_000, 1000L << retries - 1) : 500);
+            return;
+        }
+        failure = why;
         report();
         if (connected || online) main.postDelayed(giveUp, 8000);
     }
@@ -739,6 +1068,14 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     /** A player quietly skips tracks it can't decode, so check and tell the PC instead. */
     @Override public void onTracksChanged(Tracks tracks) {
         sendTracks();
+        boolean fancy = false;
+        for (Tracks.Group g : tracks.getGroups()) {
+            Format f = g.getTrackFormat(0);
+            fancy |= g.isSelected() && (MimeTypes.TEXT_SSA.equals(f.sampleMimeType) || MimeTypes.TEXT_SSA.equals(f.codecs));
+        }
+        if (styled != null && fancy != prefs.getBoolean("stylesBusy", false)) {
+            prefs.edit().putBoolean("stylesBusy", fancy).commit(); // must be on disk before a crash
+        }
         if (key.isEmpty() || tracksChecked || tracks.isEmpty()) return;
         tracksChecked = true;
         List<Tracks.Group> audio = new ArrayList<>();
@@ -816,8 +1153,16 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     }
 
     @Override public void onPlaybackStateChanged(int state) {
+        if (state == Player.STATE_READY) {
+            if (retries > 0) hideBanner.run();
+            if (chaptersFor != loads) {
+                chaptersFor = loads;
+                readChapters();
+            }
+        }
         if (state == Player.STATE_ENDED) {
             finished = key;
+            remember();
             Map<String, String> next = queue.peek();
             if (next == null) {
                 main.postDelayed(giveUp, 5000);
@@ -839,6 +1184,9 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     // ---- status to the PC
     private void tick() {
         skipParts();
+        stayAwake();
+        if (bar.shown()) bar.setButtons(buttons());
+        if (!key.isEmpty() && player.isPlaying() && System.currentTimeMillis() - savedAt > 15_000) remember();
         report();
         showInfo();
         if (key.isEmpty()) address.setText(localAddresses());
@@ -852,7 +1200,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         else if (key.isEmpty()) state = "stopped";
         else if (player.getPlaybackState() == Player.STATE_ENDED) state = "ended";
         else if (player.getPlaybackState() == Player.STATE_BUFFERING) state = "buffering";
-        else if (player.getPlaybackState() == Player.STATE_IDLE) state = "buffering";
+        else if (player.getPlaybackState() == Player.STATE_IDLE || settling) state = "buffering";
         else state = player.getPlayWhenReady() ? "playing" : "paused";
         link.send(Wire.map("key", key, "state", state, "error", failure, "finished", finished,
                 "pos", Long.toString(Math.max(0, player.getCurrentPosition())),
@@ -947,7 +1295,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     }
 
     // ---- options panel, opened with Up on the remote
-    private static final int ROWS = 7;
+    private static final int ROWS = 8;
 
     private void styleSubtitles() {
         SubtitleView v = playerView.getSubtitleView();
@@ -959,7 +1307,41 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         v.setBottomPaddingFraction(subHeight / 100f);
     }
 
+    /** Shows a list in the panel. picked is the row to start on. */
+    private void ask(String title, List<String> rows, int picked, IntConsumer then) {
+        bar.hide();
+        choices = rows;
+        choiceTitle = title;
+        choose = then;
+        panelRow = Math.max(0, picked);
+        drawPanel();
+    }
+
+    private void closePanel() {
+        choices = null;
+        choose = null;
+        panel.setVisibility(View.GONE);
+    }
+
+    private void openOptions() {
+        bar.hide();
+        choices = null;
+        panelRow = 0;
+        drawPanel();
+    }
+
     private void drawPanel() {
+        if (choices != null) {
+            // Long lists move along with the row in focus.
+            int from = Math.max(0, Math.min(panelRow - 5, choices.size() - 11));
+            StringBuilder b = new StringBuilder(choiceTitle).append('\n');
+            for (int i = from; i < Math.min(choices.size(), from + 11); i++) {
+                b.append(i == panelRow ? "\n\u25B6  " : "\n      ").append(choices.get(i));
+            }
+            panel.setText(b.append("\n\nOK chooses, Back closes"));
+            panel.setVisibility(View.VISIBLE);
+            return;
+        }
         String[] rows = {
             "Subtitle size:  " + subSize + "%",
             "Subtitle height:  " + subHeight,
@@ -967,6 +1349,7 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                     Math.abs(subDelay) / 1000f, subDelay > 0 ? "later" : "earlier")),
             "Match movie frame rate:  " + (matchRate ? "on" : "off"),
             "Playback info:  " + (showInfo ? "on" : "off"),
+            "Styled subtitles:  " + (styles ? "on" : "off"),
             "Start from the beginning",
             "Next video",
         };
@@ -979,6 +1362,19 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
     }
 
     private void panelKey(int code) {
+        if (choices != null) {
+            if (code == KeyEvent.KEYCODE_DPAD_UP) panelRow = Math.max(0, panelRow - 1);
+            else if (code == KeyEvent.KEYCODE_DPAD_DOWN) panelRow = Math.min(choices.size() - 1, panelRow + 1);
+            else if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                IntConsumer then = choose;
+                int row = panelRow;
+                closePanel();
+                then.accept(row);
+                return;
+            }
+            drawPanel();
+            return;
+        }
         int step = 0;
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_UP: panelRow = (panelRow + ROWS - 1) % ROWS; break;
@@ -997,14 +1393,18 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                     break;
                 case 3: matchRate = !matchRate; break;
                 case 4: showInfo = !showInfo; showInfo(); break;
-                case 5: if (pressed) controls.seekTo(0); break;
+                case 5:
+                    styles = !styles;
+                    say("Styled subtitles change with the next start of this app", 4000);
+                    break;
+                case 6: if (pressed) controls.seekTo(0); break;
                 default: if (pressed) skip(true); break;
             }
             styleSubtitles();
             prefs.edit().putInt("subSize", subSize).putInt("subHeight", subHeight)
-                    .putBoolean("matchRate", matchRate).apply();
-            if (pressed && panelRow >= 5) {
-                panel.setVisibility(View.GONE);
+                    .putBoolean("matchRate", matchRate).putBoolean("styles", styles).apply();
+            if (pressed && panelRow >= 6) {
+                closePanel();
                 return;
             }
         }
@@ -1016,44 +1416,159 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
         return String.format("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
     }
 
+    // ---- the bar over the video
+    @Override public long position() {
+        return controls.getCurrentPosition();
+    }
+
+    @Override public long duration() {
+        return Math.max(0, controls.getDuration());
+    }
+
+    @Override public long buffered() {
+        return controls.getBufferedPosition();
+    }
+
+    @Override public boolean playing() {
+        return player.getPlayWhenReady();
+    }
+
+    @Override public void seekBy(long ms) {
+        controls.seekTo(controls.getCurrentPosition() + ms);
+    }
+
+    @Override public void togglePlay() {
+        unsettle();
+        if (player.getPlayWhenReady()) player.pause();
+        else player.play();
+    }
+
+    private List<Tracks.Group> groups(int type) {
+        List<Tracks.Group> found = new ArrayList<>();
+        for (Tracks.Group g : player.getCurrentTracks().getGroups()) {
+            if (g.getType() == type) found.add(g);
+        }
+        return found;
+    }
+
+    private List<String> buttons() {
+        List<String> b = new ArrayList<>();
+        b.add(playing() ? "Pause" : "Play");
+        Skips.Part part = skips.offer(player.getCurrentPosition());
+        if (part != null) b.add(part.label());
+        if (!groups(C.TRACK_TYPE_TEXT).isEmpty()) b.add("Subtitles");
+        if (groups(C.TRACK_TYPE_AUDIO).size() > 1) b.add("Audio");
+        if (controls.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)) b.add("Next");
+        b.add("Options");
+        return b;
+    }
+
+    @Override public void press(String button) {
+        switch (button) {
+            case "Pause": case "Play":
+                togglePlay();
+                bar.setButtons(buttons());
+                break;
+            case "Subtitles": pickTrack(C.TRACK_TYPE_TEXT); break;
+            case "Audio": pickTrack(C.TRACK_TYPE_AUDIO); break;
+            case "Next": bar.hide(); skip(true); break;
+            case "Options": openOptions(); break;
+            default:
+                Skips.Part part = skips.offer(player.getCurrentPosition());
+                bar.hide();
+                if (part != null) pass(part);
+                break;
+        }
+    }
+
+    private static String describe(Format f, int number) {
+        String language = f.language == null || "und".equals(f.language) ? ""
+                : new java.util.Locale(f.language).getDisplayLanguage();
+        StringBuilder b = new StringBuilder(language);
+        if (f.label != null && !f.label.isEmpty() && !f.label.equalsIgnoreCase(language)) {
+            b.append(b.length() > 0 ? " - " : "").append(f.label);
+        }
+        if (f.channelCount > 0) {
+            b.append(b.length() > 0 ? ", " : "").append(kind(f.sampleMimeType)).append(' ')
+                    .append(f.channelCount > 6 ? "7.1" : f.channelCount > 2 ? "5.1" : "2.0");
+        }
+        if ((f.selectionFlags & C.SELECTION_FLAG_FORCED) != 0) b.append(" (forced)");
+        return b.length() == 0 ? "Track " + number : b.toString();
+    }
+
+    private void pickTrack(int type) {
+        boolean text = type == C.TRACK_TYPE_TEXT;
+        List<Tracks.Group> all = groups(type);
+        List<String> rows = new ArrayList<>();
+        if (text) rows.add("Off");
+        int picked = 0;
+        for (int i = 0; i < all.size(); i++) {
+            if (all.get(i).isSelected()) picked = rows.size();
+            rows.add(describe(all.get(i).getTrackFormat(0), i + 1));
+        }
+        ask(text ? "Subtitles" : "Audio", rows, picked, row -> {
+            TrackSelectionParameters.Builder p = player.getTrackSelectionParameters().buildUpon();
+            int i = text ? row - 1 : row;
+            if (text) p.setTrackTypeDisabled(type, i < 0);
+            p.clearOverridesOfType(type);
+            if (i >= 0) {
+                Tracks.Group g = all.get(i);
+                p.setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), 0));
+                if (text) {
+                    // The correction belongs to the added file; the video's own subtitles fit already.
+                    boolean added = "Added subtitles".equals(g.getTrackFormat(0).label);
+                    subtitleClock.timing = added ? Timing.parse(video.get("submap")) : null;
+                }
+            }
+            player.setTrackSelectionParameters(p.build());
+        });
+    }
+
     // ---- TV remote
     private boolean playerKey(KeyEvent e) {
         int code = e.getKeyCode();
-        boolean arrow = code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
-                || code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
-                || code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER;
+        boolean press = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER;
+        boolean arrow = press || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
+                || code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT;
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         if (panel.getVisibility() == View.VISIBLE) {
-            if (arrow && down) panelKey(code);
+            if (arrow && down && !(press && e.getRepeatCount() > 0)) panelKey(code);
             return arrow;
         }
-        if (code == KeyEvent.KEYCODE_MEDIA_NEXT || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
-            if (down) {
-                if (code == KeyEvent.KEYCODE_MEDIA_NEXT) controls.seekToNext();
-                else controls.seekToPrevious();
+        switch (code) {
+            case KeyEvent.KEYCODE_MEDIA_NEXT: if (down) controls.seekToNext(); return true;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS: if (down) controls.seekToPrevious(); return true;
+            case KeyEvent.KEYCODE_MEDIA_PLAY: if (down) { unsettle(); player.play(); } return true;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE: if (down) { unsettle(); player.pause(); } return true;
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_SPACE:
+                if (down && e.getRepeatCount() == 0) togglePlay();
+                return true;
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: if (down) seekBy(10_000); return true;
+            case KeyEvent.KEYCODE_MEDIA_REWIND: if (down) seekBy(-10_000); return true;
+            case KeyEvent.KEYCODE_MENU:
+            case KeyEvent.KEYCODE_INFO: if (down) openOptions(); return true;
+            default: break;
+        }
+        if (!arrow) return false;
+        if (!down) return true;
+        if (!bar.shown()) {
+            if (press) {
+                if (e.getRepeatCount() > 0) return true;
+                if (offerView.getVisibility() == View.VISIBLE && offered != null) {
+                    pass(offered);
+                    return true;
+                }
+                togglePlay();
             }
+            bar.setButtons(buttons());
+            boolean side = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT;
+            bar.show(!side && !press);
+            if (side) bar.key(code, e.getRepeatCount());
+            offerView.setVisibility(View.GONE);
             return true;
         }
-        boolean menu = code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_INFO;
-        if (menu || (code == KeyEvent.KEYCODE_DPAD_UP && !playerView.isControllerFullyVisible())) {
-            if (down) {
-                playerView.hideController();
-                panelRow = 0;
-                drawPanel();
-            }
-            return true;
-        }
-        if ((code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)
-                && !playerView.isControllerFullyVisible()) {
-            if (down) {
-                long step = e.getRepeatCount() > 5 ? 30_000 : 10_000;
-                controls.seekTo(controls.getCurrentPosition()
-                        + (code == KeyEvent.KEYCODE_DPAD_LEFT ? -step : step));
-                say(clock(controls.getCurrentPosition()), 1500);
-            }
-            return true;
-        }
-        return playerView.dispatchKeyEvent(e);
+        return bar.key(code, e.getRepeatCount());
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
@@ -1073,9 +1588,9 @@ public final class MainActivity extends Activity implements LinkServer.Listener,
                 super.onBackPressed();
             }
         } else if (panel.getVisibility() == View.VISIBLE) {
-            panel.setVisibility(View.GONE);
-        } else if (playerView.isControllerFullyVisible()) {
-            playerView.hideController();
+            closePanel();
+        } else if (bar.shown()) {
+            bar.hide();
         } else {
             halt();
             report();
